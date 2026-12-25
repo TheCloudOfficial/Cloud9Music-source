@@ -1,0 +1,17 @@
+.venv/
+.tools/
+build/
+dist/
+sources/
+__pycache__/
+.DS_Store
+
+# Downloaded by setup.sh
+models/**/*.pth
+models/**/*.safetensors
+whisper-models/
+
+# Your own data from running the app from this folder
+*.db
+settings.json
+lyrics-queue.json

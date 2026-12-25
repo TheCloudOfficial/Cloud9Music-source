@@ -1,0 +1,3 @@
+Genre-from-sound model: PANNs Cnn10 (Kong, Cao, Iqbal, Wang, Wang, Plumbley, "PANNs: Large-Scale Pretrained
+Audio Neural Networks for Audio Pattern Recognition", 2020). Weights: Cnn10_mAP=0.380.pth,
+https://zenodo.org/records/3987831, licensed CC BY 4.0. Class names: AudioSet ontology (Google), CC BY 4.0.

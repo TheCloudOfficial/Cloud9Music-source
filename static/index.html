@@ -1,0 +1,1238 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cloud9Music</title>
+<style>
+  /* Lilita One (SIL Open Font License, see fonts/LilitaOne-OFL.txt): the wordmark, tabs, headings, main buttons and the
+     player's readout. It has one weight only. Body text and tables use the Mac's own SF Pro Rounded (ui-rounded). */
+  @font-face { font-family: "Lilita One"; src: url("/static/fonts/LilitaOne-Regular.ttf") format("truetype");
+               font-weight: 400; font-style: normal; font-display: swap; }
+  /* "On Cloud 9": Midnight Navy #0E2A47, Deep Sky #2468B0, Sky #4E9BDD, Day Sky #8CC8F2, Ice #F3F9FE, Cloud White.
+     Dark (night sky) is the default; light (day sky) is the switch in the header. The server writes the saved
+     choice into <html data-theme> before the page is sent, so it opens in the right mode. */
+  :root, [data-theme="dark"] {
+    --bg: #0a1e33;        /* page: night below Midnight Navy */
+    --panel: #0e2a47;     /* Midnight Navy: panels */
+    --panel-2: #0c2540;   /* the side column */
+    --raise: #173a5e;     /* buttons, chips, hovered rows */
+    --raise-2: #1d4570;   /* button hover */
+    --line: #21476f;      /* lines and field edges */
+    --line-soft: #183757; /* row separators */
+    --inset: #081a2d;     /* fields, rows inside panels */
+    --text: #f3f9fe; --muted: #9dbbd8; --faint: #7f9fc0;
+    --accent: #8cc8f2; --accent-hover: #a6d6f6; --accent-ink: #0e2a47;      /* Day Sky: accent on navy */
+    --accent-soft: rgba(140,200,242,.14); --accent-line: #2f5f8c; --on-accent-soft: #d4ebfb;
+    --ok: #5ad69a; --err: #ff7a85; --warn: #f5c25a; --lock: #b9a6ff; --rb: #7de3d3; --rb-line: #1f5a5a;
+    --ok-line: #23574a; --key-line: #3c4a85; --key-text: #c9bfff; --vocal: #f070d6;
+    --err-soft: rgba(255,122,133,.12); --err-text: #ffc0c6;
+    --limit-bg: #2b2a24; --limit-text: #f6e2b0; --lock-track: #2c3166;
+    --hover-row: rgba(243,249,254,.035); --band: rgba(243,249,254,.05);
+    --cloud-fill: #f3f9fe; --cloud-stroke: transparent;
+    --panel-shadow: inset 0 1px 0 rgba(243,249,254,.05);
+    --dock-shadow: 0 -12px 32px rgba(3,12,24,.6);
+    color-scheme: dark;
+  }
+  [data-theme="light"] {
+    --bg: #f3f9fe;        /* Ice */
+    --panel: #ffffff;     /* Cloud White */
+    --panel-2: #eaf4fd;
+    --raise: #e3f0fb; --raise-2: #d4e8f9;
+    --line: #cfe3f5; --line-soft: #e4eff9;
+    --inset: #f5faff;
+    --text: #0e2a47; --muted: #446080; --faint: #56708b;     /* Midnight Navy text */
+    --accent: #2468b0; --accent-hover: #1d5a9b; --accent-ink: #ffffff;    /* Deep Sky: main accent */
+    --accent-soft: rgba(36,104,176,.10); --accent-line: #9cc6ea; --on-accent-soft: #1d5a9b;
+    --ok: #117a51; --err: #c53344; --warn: #955f00; --lock: #6a4fd0; --rb: #0e8476; --rb-line: #9fd8cf;
+    --ok-line: #a6dcc2; --key-line: #c9c0f2; --key-text: #5a43c4; --vocal: #c42aa6;
+    --err-soft: rgba(201,52,69,.08); --err-text: #a3283a;
+    --limit-bg: #fff5dc; --limit-text: #5c4300; --lock-track: #ddd6fb;
+    --hover-row: rgba(36,104,176,.045); --band: rgba(36,104,176,.06);
+    --cloud-fill: #ffffff; --cloud-stroke: #0e2a47;
+    --panel-shadow: 0 1px 2px rgba(14,42,71,.05), 0 10px 28px rgba(36,104,176,.08);
+    --dock-shadow: 0 -10px 30px rgba(14,42,71,.12);
+    color-scheme: light;
+  }
+  :root {
+    /* energy, sky to sunset: calm Day Sky → Sky → dusk lavender → sunset pink → sunset coral (same in both modes) */
+    --e-calm: #8cc8f2; --e-easy: #4e9bdd; --e-groove: #a68ef5; --e-high: #f590c4; --e-peak: #ff6f61;
+    --on-color: #0e2a47;  /* text on energy colours */
+    --screen: #061526;    /* the player's waveform screen stays dark in both modes */
+    --display: "Lilita One", ui-rounded, -apple-system, BlinkMacSystemFont, sans-serif;
+    --body: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    /* text sizes: xs only for marks inside small shapes, s for labels and table heads, m for most text, b the base */
+    --fs-xs: 11px; --fs-s: 12px; --fs-m: 13px; --fs-b: 14px; --fs-l: 16px; --fs-xl: 19px; --fs-2xl: 24px;
+    /* corners, bubbly: panels 24, rows 16, controls and waveforms 12, small tiles 8, ticks 4, pills 999. Spacing steps:
+       2 4 6 8 12 16 20 24 32 (DESIGN.md; tests/test_design_steps.py keeps to both) */
+    --r-panel: 24px; --r-row: 16px; --r-ctl: 12px;
+  }
+  * { box-sizing: border-box; }
+  summary { line-height: 24px; }
+  body { margin: 0; font: var(--fs-b)/1.45 var(--body); background: var(--bg); color: var(--text);
+         -webkit-font-smoothing: antialiased; transition: background-color .2s, color .2s; }
+  h1, h2, h3, .tabs button, button.primary, .count, .gp-title b, #gp-info b {
+    font-family: var(--display); font-weight: 400; font-synthesis: none; letter-spacing: .005em; }
+  ::selection { background: var(--accent-soft); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  main { max-width: 1240px; margin: 0 auto; padding: 20px 24px 80px; }
+  .top { max-width: 860px; }
+  .cols { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+  @media (max-width: 960px) { .cols { grid-template-columns: 1fr; } }
+  .col-head { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; min-height: 30px; }
+  .col-head h2 { font-size: var(--fs-xl); margin: 0; }
+  /* every small label is this pill; the rules further down only change its colour */
+  .count, .ver, .pill, .src, .src-mix .end, .tier, .lyr, .hist-st, .an-edited, .an-opts span, .si-tally span, .si-tags span, .t-md .md {
+    display: inline-block; font-size: var(--fs-s); line-height: 18px; font-weight: 500; padding: 0 8px; border-radius: 999px;
+    border: 1px solid transparent; background: var(--raise); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .count { font-weight: 400; }
+  .count.ok { color: var(--ok); } .count.bad { color: var(--err); }
+  .side { background: var(--panel-2); border-radius: var(--r-panel); padding: 16px; }
+  .miss { background: var(--panel); border-radius: var(--r-row); padding: 8px 12px;
+          margin-bottom: 8px; display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
+  .miss.locked { box-shadow: inset 3px 0 0 var(--lock); } .miss.error { box-shadow: inset 3px 0 0 var(--err); }
+  .miss .m-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .miss .m-from { grid-column: 1 / -1; color: var(--muted); font-size: var(--fs-s); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .moved { color: var(--muted); font-size: var(--fs-m); margin-top: 8px; }
+  .limits:empty { display: none; }
+  .limit { background: var(--limit-bg); color: var(--limit-text); border-radius: var(--r-row); padding: 8px 12px;
+           box-shadow: inset 3px 0 0 var(--warn); font-size: var(--fs-m); margin-bottom: 8px; line-height: 1.45; }
+  .limit b { color: var(--warn); }
+  .t-meta.waiting { color: var(--warn); }
+  .t-via { grid-column: 1 / -1; font-size: var(--fs-m); color: var(--muted); }
+  .mylib .col-head { flex-wrap: wrap; }
+  .check { display: flex; gap: 8px; align-items: flex-start; min-height: 24px; padding: 2px 0; margin-top: 4px; font-size: var(--fs-m); cursor: pointer; }
+  .check input { margin-top: 4px; }
+  #settings h2.second { margin-top: 20px; }
+
+  /* ---------------------------------------------------------------- header: wordmark + big tabs
+     No rule under it: it sits on the page like the panels below, and the open tab is a soft pill. */
+  .apphead { display: flex; align-items: center; gap: 12px; margin: 0 0 24px; }
+  .apphead h1 { margin: 0; font-size: 30px; line-height: 1; letter-spacing: -.005em; display: flex; align-items: center; gap: 8px; }
+  .mark { width: 38px; height: 27px; flex: none; }
+  .mark path { fill: var(--cloud-fill); stroke: var(--cloud-stroke); stroke-width: 2; stroke-linejoin: round; }
+  /* dark / light switch: two bubbles, the current mode's lit */
+  .theme-btn { display: inline-flex; align-items: center; gap: 2px; padding: 4px; margin: 0 0 0 8px;
+               background: var(--inset); border: 0; border-radius: 999px; }
+  .theme-btn:hover { background: var(--inset); }
+  .theme-btn svg { width: 28px; height: 24px; padding: 4px 6px; border-radius: 999px; color: var(--muted);
+                   transition: background-color .18s, color .18s; }
+  .theme-btn .moon path { fill: currentColor; }
+  .theme-btn .sun circle { fill: currentColor; } .theme-btn .sun path { stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; fill: none; }
+  [data-theme="dark"] .theme-btn .moon, [data-theme="light"] .theme-btn .sun { background: var(--accent); color: var(--accent-ink); }
+  .ver { margin: 4px auto 0 0; }
+  .ver:empty { display: none; }
+  .apphead .tabs { display: flex; gap: 4px; background: none; padding: 0; border-radius: 0; }
+  .apphead .tabs button { border: 0; background: none; color: var(--muted); font-size: var(--fs-xl); line-height: 1;
+                          padding: 9px 16px 10px; /* optical: centers Lilita One */ border-radius: 999px; white-space: nowrap;
+                          transition: background-color .18s, color .18s, filter .12s ease-out; }
+  @media (max-width: 1060px) {
+    .apphead .tabs button { font-size: var(--fs-l); padding: 8px 11px 9px; /* optical: centers Lilita One */ }
+  }
+  @media (max-width: 999px) {   /* narrow window: logo and switch on top, the tabs on their own row below */
+    .apphead { flex-wrap: wrap; row-gap: 12px; }
+    .apphead .tabs { order: 3; width: 100%; }
+  }
+  .apphead .tabs button:hover { color: var(--text); background: var(--band); }
+  .apphead .tabs button.on { color: var(--text); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); }
+  .apphead .tabs button:active { transform: none; }
+  .apphead .tabs button:focus-visible { outline-offset: 2px; }
+  /* small switches (the set's Table / Journey view) */
+  .tabs { display: inline-flex; background: var(--inset); border-radius: 999px; padding: 4px; }
+  .tabs button { border: 0; background: none; color: var(--muted); padding: 6px 16px; border-radius: 999px; }
+  .tabs button.on { background: var(--raise); color: var(--text); }
+
+  .build h2, .mylib h2 { font-size: var(--fs-xl); margin: 0 0 4px; }
+  .hint { color: var(--muted); font-size: var(--fs-m); }
+  .form { display: flex; flex-wrap: wrap; gap: 12px 20px; margin-top: 12px; align-items: end; }
+  .form label.wide { flex: 1 1 300px; }
+  .form label { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-m); color: var(--muted); }
+  input, select { font: inherit; background: var(--inset); color: var(--text); border: 1px solid var(--line); border-radius: var(--r-ctl); padding: 6px 8px; }
+  input::placeholder, textarea::placeholder { color: var(--faint); }
+  input:focus-visible, select:focus-visible { outline-offset: -1px; border-color: transparent; }
+  input[type=range] { height: 24px; padding: 0; accent-color: var(--accent); background: none; border: 0; }
+  input[type=checkbox] { accent-color: var(--accent); }
+  .stepper { display: flex; align-items: stretch; }
+  .stepper input { width: 64px; border-radius: var(--r-ctl) 0 0 var(--r-ctl); -moz-appearance: textfield; }
+  .stepper input::-webkit-inner-spin-button, .stepper input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+  .stepper .arrows { display: flex; }
+  .stepper .arrows button { width: 28px; padding: 0; font-size: var(--fs-xs); line-height: 1; border-radius: 0; border-left: 0; user-select: none; }
+  .stepper .arrows button:last-child { border-radius: 0 var(--r-ctl) var(--r-ctl) 0; }
+  .stepper .arrows button:hover { background: var(--raise-2); color: var(--accent); }
+  .pair { display: flex; align-items: center; gap: 6px; } .pair input { width: 70px; }
+  .genres-pick { display: flex; gap: 12px; align-items: flex-start; margin-top: 12px; }
+  .genres-pick .lbl { font-size: var(--fs-m); color: var(--muted); padding-top: 4px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-size: var(--fs-m); line-height: 19px; padding: 4px 12px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
+  .chip:hover { color: var(--text); border-color: var(--accent-line); }
+  .chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--on-accent-soft); }
+  .chip .n { opacity: .6; margin-left: 4px; font-variant-numeric: tabular-nums; }
+  .chip.ex { background: var(--err-soft); border-color: var(--err); color: var(--err-text); text-decoration: line-through; text-decoration-color: var(--err); }
+  .chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .genres-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .genre-opts { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; font-size: var(--fs-m); color: var(--muted); }
+  .genre-opts .check.off { opacity: .45; }
+  .check.inline { margin: 0; align-items: center; }
+  /* keys: the Camelot wheel as two rows, minor (A) over major (B) */
+  .keys-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; max-width: 860px; }
+  .keys-grid .chip { padding: 4px 0; font-variant-numeric: tabular-nums; }
+  @media (max-width: 760px) { .keys-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+  .genre-opts select { padding: 4px 8px; font-size: var(--fs-m); }
+  /* what most sets don't need, one click away; the line says what's switched on inside */
+  .more { margin-top: 16px; border-top: 1px solid var(--line-soft); padding-top: 12px; }
+  .more > summary { cursor: pointer; width: fit-content; border-radius: 8px; }
+  .more > summary b { font-weight: 600; } .more > summary span { color: var(--on-accent-soft); font-size: var(--fs-m); margin-left: 8px; }
+  /* energy middle + range */
+  .energy-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 12px; font-size: var(--fs-m); color: var(--muted); }
+  .en-ctl { display: inline-flex; gap: 16px; align-items: center; }
+  .en-ctl label { display: inline-flex; align-items: center; gap: 6px; }
+  .en-ctl b { color: var(--text); min-width: 22px; display: inline-block; font-variant-numeric: tabular-nums; }
+  .en-ctl input[type=range] { width: 120px; }
+  .en-ctl.off { opacity: .45; }
+  .en-strip { display: inline-flex; gap: 2px; }
+  .en-strip i { width: 19px; height: 19px; border-radius: 50%; font-style: normal; font-size: var(--fs-xs); font-weight: 700; color: var(--on-color);
+                display: inline-flex; align-items: center; justify-content: center; }
+  .en-strip i.out { opacity: .18; }
+  .en-strip i.mid { outline: 2px solid var(--text); outline-offset: 1px; }
+  .ok-txt { color: var(--ok); }
+  .jlines .band { fill: var(--band); }
+  .jlines .band-mid { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 3 5; }
+  .lg-chip i.lg-band { width: 22px; height: 12px; border-radius: 999px; background: var(--band); }
+  .lg-chip i.lg-line.mid { border-top: 2px dashed var(--muted); }
+  .libline { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line-soft); font-size: var(--fs-m); color: var(--muted); }
+  .libline .warn { color: var(--warn); display: block; margin-top: 4px; }
+  .libline .ok-note { color: var(--ok); display: block; margin-top: 4px; }
+  .libline .live { color: var(--muted); font-size: var(--fs-s); } .libline .live.on { color: var(--ok); }
+  .libline button.link { font-size: var(--fs-m); }
+  #set-result { margin: 16px 0; }
+  #s-name { width: 340px; }
+  #m-q { width: 140px; }
+  #an-pick { margin-top: 4px; }
+  .setcard { background: var(--panel); border-radius: var(--r-panel); padding: 20px 24px; box-shadow: var(--panel-shadow); }
+  .sethead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .sethead h3 { margin: 0; font-size: var(--fs-xl); }
+  .stats { display: flex; gap: 16px; flex-wrap: wrap; font-size: var(--fs-m); color: var(--muted); margin: 6px 0 12px; }
+  .stats b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  /* ---------------------------------------------------------------- tables */
+  table.tl { width: 100%; border-collapse: collapse; font-size: var(--fs-m); }
+  table.tl th { text-align: left; font-size: var(--fs-s); color: var(--muted); font-weight: 500; padding: 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  table.tl td { padding: 6px 6px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+  table.tl tr:hover td { background: var(--hover-row); }
+  .tt { font-weight: 600; } .ta { color: var(--muted); font-size: var(--fs-m); }
+  .src.download, .src-mix .end.dl { background: none; color: var(--accent); border-color: var(--accent-line); }
+  .src.rekordbox, .src-mix .end.rb { background: none; color: var(--rb); border-color: var(--rb-line); }
+  [data-theme="light"] .src.rekordbox, [data-theme="light"] .src-mix .end.rb { color: #0d786b; }
+  .src-mix { display: flex; align-items: center; gap: 8px; font-size: var(--fs-m); color: var(--muted); }
+  .src-mix input { width: 130px; }
+  .src-mix b { color: var(--text); font-weight: 600; min-width: 190px; font-variant-numeric: tabular-nums; }
+  .cam { font-weight: 700; } .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .ebar { display: inline-block; width: 44px; height: 6px; background: var(--line); border-radius: 4px; vertical-align: middle; overflow: hidden; }
+  .ebar i { display: block; height: 100%; background: linear-gradient(90deg, var(--e-calm), var(--e-easy), var(--e-groove), var(--e-high), var(--e-peak)); }
+  .why { color: var(--muted); font-size: var(--fs-s); } .tr { color: var(--muted); font-size: var(--fs-s); white-space: nowrap; }
+  #s-add { white-space: nowrap; }
+  @media (max-width: 960px) { table.set .why, table.set .t-genre { display: none; } }   /* narrow window: keep the titles and ✕ in view */
+  .tr.ok { color: var(--ok); }
+  .warnx { color: var(--warn); font-size: var(--fs-s); }
+  .grp { margin-top: 16px; } .grp-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .grp-head h4 { margin: 0; font-size: var(--fs-b); font-weight: 700; } .gtag { cursor: pointer; display: inline-block; padding: 2px 8px; font-weight: inherit; border-radius: 999px; background: var(--band);
+    border: 1px solid transparent; white-space: nowrap; transition: background-color .15s ease, border-color .15s ease, filter .12s ease-out; }
+  .gtag:hover { background: var(--accent-soft); border-color: var(--accent-line); }
+  .gtag.none { color: var(--muted); border-color: var(--line); border-style: dashed; background: none; }
+  /* set editing: drag ⋮⋮ to reorder, ideas between tracks */
+  .nw { white-space: nowrap; }
+  .grip-cell { width: 36px; padding: 2px 0 !important; }
+  .grip { cursor: grab; touch-action: none; -webkit-user-select: none; user-select: none; background: none; border: 0; color: var(--muted); width: 32px; height: 36px; padding: 0;
+          border-radius: 12px; font-size: var(--fs-l); letter-spacing: -2px; line-height: 1; }
+  table.tl.row-ghost { position: fixed; z-index: 55; pointer-events: none; will-change: transform; border-collapse: separate; border-spacing: 0;
+          background: var(--raise); border-radius: var(--r-row); box-shadow: 0 14px 34px rgba(3,12,24,.4), inset 0 0 0 1px var(--accent-line); opacity: .95; }
+  table.tl.row-ghost td { border: 0; }
+  /* adding any song to the set */
+  .adder { background: var(--inset); border-radius: var(--r-row); padding: 12px; margin: 4px 0 12px; }
+  .adder input { width: 100%; background: var(--panel); }
+  .in-res.add-res { display: flex; flex-wrap: wrap; gap: 4px 12px; cursor: default; }
+  .in-res.add-res .nm { flex: 1 1 240px; }
+  .set-note { color: var(--ok); font-size: var(--fs-m); margin: 0 0 8px; }
+  .grip:hover, .grip:focus-visible { color: var(--text); background: var(--raise); }
+  body.dragging-set, body.dragging-set * { cursor: grabbing !important; -webkit-user-select: none; user-select: none; }
+  tr.dragging td { opacity: .3; }
+  tr.drop-before td { box-shadow: inset 0 2px 0 var(--accent); }
+  tr.drop-after td { box-shadow: inset 0 -2px 0 var(--accent); }
+  table.tl tr.gap td { padding: 0 6px 6px 34px; background: none; }
+  .idea-toggle { font-size: var(--fs-m); padding: 2px 12px; }
+  .ideas { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 8px; margin: 6px 0 4px; }
+  .idea { background: var(--inset); border-radius: var(--r-row); padding: 8px 12px; }
+  .idea.up { box-shadow: inset 3px 0 0 var(--accent); } .idea.down { box-shadow: inset 3px 0 0 var(--rb); }
+  .idea-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+  .idea-kind { font-size: var(--fs-m); font-weight: 700; }
+  .idea.up .idea-kind { color: var(--accent); } .idea.down .idea-kind { color: var(--rb); }
+  .idea-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 2px; }
+  .idea-why { margin: 6px 0 0; padding-left: 16px; font-size: var(--fs-m); color: var(--muted); }
+  .idea-why li { margin: 2px 0; }
+  button.small { padding: 4px 12px; font-size: var(--fs-m); }
+  button.primary.small { font-size: var(--fs-b); padding: 4px 12px; }
+  /* set view switch + previews */
+  .setview { display: flex; align-items: center; gap: 12px; margin: 0 0 4px; padding: 6px 0; position: sticky; top: 0; z-index: 3; background: var(--panel); }   /* stays in view, so Undo is never far */
+  .tabs.small { padding: 2px; } .tabs.small button { padding: 4px 12px; font-size: var(--fs-b); }
+  .play, .an-play, .st-play { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 26px; height: 26px;
+          padding: 0; border-radius: 50%; font-size: var(--fs-xs); line-height: 1; background: var(--raise); border: 1px solid var(--line); color: var(--text); }
+  .play { margin-right: 6px; }
+  .play:hover, .an-play:hover { border-color: var(--accent); color: var(--accent); }
+  .play.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .nowplay { display: flex; align-items: center; gap: 8px; font-size: var(--fs-m); color: var(--muted); background: var(--inset);
+             border-radius: var(--r-ctl); padding: 6px 12px; margin: 0 0 8px; }
+  .nowplay[hidden] { display: none; }
+  .nowplay b { color: var(--text); }
+  .nowplay .pbar { flex: 0 0 140px; height: 4px; background: var(--line); border-radius: 999px; overflow: hidden; margin-left: auto; }
+  .nowplay .pbar i { display: block; height: 100%; background: var(--accent); }
+  /* journey view: one bubble per song, height and color = energy */
+  .e-calm { background: var(--e-calm); } .e-easy { background: var(--e-easy); } .e-groove { background: var(--e-groove); }
+  .e-high { background: var(--e-high); } .e-peak { background: var(--e-peak); }
+  .jlegend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: var(--fs-m); color: var(--muted); margin: 2px 0 6px; }
+  .jlegend .lg-title { color: var(--text); font-weight: 600; }
+  .lg-chip { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .lg-chip i { display: inline-block; width: 13px; height: 13px; border-radius: 50%; }
+  .lg-chip i.lg-est { background: none; border: 2px dashed var(--muted); width: 11px; height: 11px; }
+  .lg-chip i.lg-line { width: 22px; height: 0; border-radius: 0; border-top: 3px solid var(--ok); }
+  .lg-chip i.lg-line.k { border-top: 3px dashed var(--warn); }
+  .journey { overflow-x: auto; padding: 6px 0 2px; }
+  .jtrack { position: relative; height: 330px; }
+  .jlines { position: absolute; left: 0; top: 0; }
+  .jlines line { stroke-width: 3; stroke-linecap: round; }
+  .jlines line.h { stroke: var(--ok); stroke-opacity: .55; }
+  .jlines line.k { stroke: var(--warn); stroke-opacity: .75; stroke-dasharray: 6 6; }
+  .jcol { position: absolute; top: 0; height: 100%; }
+  .jcol:hover .jbubble { transform: translateX(-50%) scale(1.08); }
+  .jbubble { position: absolute; left: 50%; transform: translateX(-50%); width: 46px; height: 46px; border-radius: 50%;
+             display: flex; align-items: center; justify-content: center; font: var(--fs-xl) var(--display); color: var(--on-color);
+             box-shadow: 0 0 0 4px var(--panel); transition: transform .12s; }
+  .jbubble.est { outline: 2px dashed var(--muted); outline-offset: 4px; }
+  .jidea { position: absolute; right: -26px; z-index: 2; font-size: var(--fs-s); padding: 1px 8px; border-radius: 999px;
+           background: var(--panel); border: 1px dashed var(--accent-line); color: var(--muted); white-space: nowrap; }
+  .jidea:hover { color: var(--text); border-color: var(--accent); }
+  .jinfo { position: absolute; left: 6px; right: 6px; text-align: center; font-size: var(--fs-m); border-top: 1px solid var(--line-soft); padding-top: 8px; }
+  .jnum { color: var(--muted); font-size: var(--fs-s); font-variant-numeric: tabular-nums; }
+  .jtitle { color: var(--text); font-weight: 600; line-height: 1.25; margin: 4px 0 2px; display: -webkit-box; -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical; overflow: hidden; }
+  .jartist { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .jplay { margin-top: 6px; } .jplay .play { margin-right: 0; }
+  .exported { margin-top: 8px; font-size: var(--fs-m); color: var(--muted); background: var(--inset); border-radius: var(--r-row); padding: 8px 16px; }
+  .exported b { color: var(--text); }
+
+  /* ---------------------------------------------------------------- base components */
+  h1 { font-size: 30px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 12px; }
+  .card { background: var(--panel); border-radius: var(--r-panel); padding: 20px 24px; box-shadow: var(--panel-shadow); }
+  textarea { width: 100%; min-height: 96px; resize: vertical; background: var(--inset); color: var(--text);
+             border: 1px solid var(--line); border-radius: 16px; padding: 12px 16px; font: inherit; }
+  textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+  #urls { min-height: 112px; }   /* four example lines show in full */
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  .seg { display: inline-flex; background: var(--inset); border-radius: 999px; padding: 4px; gap: 2px; }
+  .seg label { position: relative; padding: 4px 16px; cursor: pointer; color: var(--muted); border-radius: 999px; }
+  .seg label:hover { color: var(--text); }
+  .seg input { position: absolute; opacity: 0; pointer-events: none; }
+  .seg input:checked + span { color: var(--text); }
+  .seg label:has(input:checked) { background: var(--raise); }
+  .seg label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+  button, select { font: inherit; border: 1px solid var(--line); background: var(--raise); color: var(--text);
+           padding: 6px 16px; border-radius: 999px; cursor: pointer; transition: filter .12s ease-out; }
+  button:hover { border-color: var(--accent-line); background: var(--raise-2); }
+  button:active { transform: translateY(1px); }
+  :is(button, a.link):active:not(:disabled) { filter: brightness(.88); transition-duration: 0s; }   /* instant down, .12s back up; no shrinking, which loses clicks at the edge */
+  button[hidden] { display: none !important; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-size: var(--fs-l); padding: 6px 20px; }
+  button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.primary:disabled { opacity: .5; cursor: default; transform: none; }
+  /* Quiet actions: a faint pill that firms up on hover, so they read as something to press. */
+  button.link, a.link { min-height: 24px; display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; line-height: 1.35;
+           background: var(--band); border: 1px solid transparent; color: var(--muted); padding: 4px 12px;
+           border-radius: 999px; white-space: nowrap; text-decoration: none;
+           transition: background-color .15s ease, color .15s ease, border-color .15s ease, filter .12s ease-out; }
+  button.link:hover, a.link:hover { color: var(--text); background: var(--accent-soft); border-color: var(--accent-line); text-decoration: none; }
+  button.link:disabled { opacity: .55; cursor: default; transform: none; }
+  button.link.bare { background: none; border-color: transparent; padding: 2px 6px; }
+  button.link.bare:hover { background: var(--accent-soft); }
+  a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .spacer { flex: 1; }
+  .msg { margin-top: 8px; color: var(--err); min-height: 1em; transition: opacity .18s ease-out; }
+  .msg:empty { opacity: 0; transition: none; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin: 24px 0 12px; color: var(--muted); font-size: var(--fs-m); }
+  .toolbar > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .toolbar strong { color: var(--text); font-weight: 600; }
+  .toolbar select { flex: 0 1 auto; padding: 4px 8px; font-size: var(--fs-m); min-width: 180px; max-width: 320px; text-overflow: ellipsis; }
+
+  /* settings */
+  #settings { margin-top: 12px; display: none; }
+  #settings.open { display: block; }
+  #settings h2 { font-size: var(--fs-xl); margin: 0 0 6px; }
+  #settings p { color: var(--muted); margin: 6px 0; font-size: var(--fs-m); max-width: 72ch; }
+  #settings p b { color: var(--text); }
+  .fb-form { margin-top: 8px; max-width: 72ch; }
+  .rt { width: min(560px, 92vw); border: 0; border-radius: var(--r-panel); background: var(--panel); color: var(--text); padding: 24px; }
+  .rt::backdrop { background: rgba(3, 12, 24, .6); }
+  .rt h2 { margin: 0 0 4px; }
+  .rt p { color: var(--muted); margin: 6px 0; }
+  .rt audio { width: 100%; margin: 12px 0 8px; }
+  .rt .rt-scale { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; }
+  .rt .rt-scale button { padding: 8px 0; font-family: var(--display); font-size: var(--fs-xl); }
+  .rt .rt-ends { display: flex; justify-content: space-between; font-size: var(--fs-m); color: var(--muted); margin-top: 4px; }
+  .rt .row { margin-top: 16px; }
+  .steps { margin: 16px 0; padding-left: 20px; }
+  .steps li { margin-bottom: 16px; }
+  #crash-text { max-height: 40vh; overflow: auto; margin: 12px 0 0; padding: 12px; border-radius: var(--r-ctl); background: var(--bg); font-size: var(--fs-s); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .newer { display: flex; justify-content: center; align-items: center; gap: 12px; margin: 0 0 12px; }
+  .newer[hidden] { display: none; }
+  .newer a { padding: 4px 16px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-family: var(--display); font-size: var(--fs-l); text-decoration: none; }
+  .newer a:hover { background: var(--accent-hover); }
+  .helpbox { width: min(960px, 92vw); }
+  .helpbox[open] { display: flex; flex-direction: column; height: 86vh; }
+  .help-head { display: flex; align-items: center; gap: 12px; }
+  .help-head h2 { margin: 0; flex: 1; }
+  .help-cols { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 24px; min-height: 0; flex: 1; margin-top: 16px; }
+  #help-nav { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 4px; }
+  #help-nav button { background: none; border: 0; text-align: left; font: inherit; color: var(--muted); padding: 6px 12px; border-radius: 8px; }
+  #help-nav button:hover, #help-nav button.on { color: var(--text); background: var(--line-soft); }
+  #help-body { overflow-y: auto; padding: 4px 12px 24px 4px; line-height: 1.55; }
+  #help-body h2 { margin: 24px 0 8px; }
+  #help-body section:first-child h2 { margin-top: 0; }
+  #help-body p { color: var(--text); margin: 8px 0; }
+  #help-body table { border-collapse: collapse; width: 100%; margin: 12px 0; }
+  #help-body td, #help-body th { border-bottom: 1px solid var(--line-soft); padding: 8px; text-align: left; vertical-align: top; }
+  #help-body mark { background: var(--accent); color: var(--accent-ink); border-radius: 4px; }
+  @media (max-width: 820px) { .help-cols { grid-template-columns: 1fr; } #help-nav { display: none; } }
+  .keys[open] { display: flex; flex-direction: column; max-height: 86vh; }
+  .keys #keys-list { overflow-y: auto; margin: 8px 0; padding-right: 8px; }
+  .keys h3 { margin: 16px 0 4px; font-size: var(--fs-m); color: var(--muted); }
+  .key-row { display: flex; align-items: center; gap: 12px; min-height: 32px; border-bottom: 1px solid var(--line); padding: 4px 0; }
+  .key-row span { flex: 1; }
+  .key-row button[data-key], .key-row kbd { min-width: 72px; text-align: center; font: inherit; }
+  .key-row kbd { color: var(--muted); }
+  #keys-msg button { margin-left: 8px; }
+  .key-row button.on { background: var(--accent); color: var(--accent-ink); }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .status-row { display: flex; gap: 12px; font-size: var(--fs-m); margin-top: 8px; flex-wrap: wrap; }
+  .yes { color: var(--ok); } .no { color: var(--muted); } .bad { color: var(--err); font-size: var(--fs-m); }
+
+  /* jobs */
+  .job { margin-bottom: 12px; }
+  .job-head { display: flex; align-items: center; gap: 8px; }
+  .job-title { font-weight: 700; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pill.done { color: var(--ok); } .pill.error { color: var(--err); }
+  .tracks { margin-top: 12px; display: grid; gap: 4px; }
+  .track { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 8px 12px 8px;
+           border-radius: var(--r-row); background: var(--inset); }
+  .t-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .t-meta { color: var(--muted); font-size: var(--fs-m); text-align: right; white-space: nowrap; }
+  .t-meta.done { color: var(--ok); } .t-meta.error { color: var(--err); } .t-meta.skipped { color: var(--warn); }
+  .t-meta.locked { color: var(--lock); }
+  .bar { grid-column: 1 / -1; height: 3px; background: var(--line); border-radius: 999px; overflow: hidden; margin-top: 4px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+  .bar.done > i { background: var(--ok); opacity: .7; } .bar.error > i { background: var(--err); }
+  .bar.skipped > i { background: var(--warn); } .bar.locked { background: var(--lock-track); }
+  .t-err { grid-column: 1 / -1; color: var(--err); font-size: var(--fs-m); }
+  .t-err.locked { color: var(--lock); }
+  .t-note { grid-column: 1 / -1; color: var(--warn); font-size: var(--fs-m); }
+  .t-src { color: var(--muted); font-size: var(--fs-s); }
+  .t-md { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--fs-m); color: var(--muted); margin: 1px 0 4px; }
+  .t-md .md-artist { color: var(--text); opacity: .85; margin-right: 2px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .t-md .md b { color: var(--text); font-weight: 600; }
+  .t-md .md.key { display: inline-flex; gap: 4px; border-color: var(--key-line); }
+  .t-md .md.key .cam { color: var(--key-text); } .t-md .md.key .kn { color: var(--text); }
+  .t-md .md.muted { border-style: dashed; }
+  /* Explicit / Clean (lyrics.py): explicit in the error colour, clean in the ok colour, words always shown */
+  .lyr { font-weight: 700; background: none; }
+  .lyr.e { color: var(--err-text); background: var(--err-soft); border-color: var(--err); }
+  .lyr.c { color: var(--ok); border-color: var(--ok-line); }
+  .lyr.wait { color: var(--muted); border-color: var(--line); border-style: dashed; font-weight: 500; }
+  .tt .lyr { margin-left: 6px; }
+  .t-link { grid-column: 1 / -1; font-size: var(--fs-m); color: var(--muted); display: flex; gap: 6px; align-items: center; min-width: 0; }
+  .t-link a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .t-link button.link { font-size: var(--fs-m); padding: 1px 8px; }
+  .t-link > span { white-space: nowrap; flex-shrink: 0; }
+  .tier { margin-left: 6px; }
+  .tier.best { background: none; color: var(--ok); border-color: var(--ok-line); }
+  .where { grid-column: 1 / -1; margin-top: 4px; font-size: var(--fs-m); }
+  .where summary { cursor: pointer; color: var(--lock); font-size: var(--fs-m); }
+  .where ul { margin: 6px 0 2px; padding-left: 20px; }
+  .where li { margin: 2px 0; }
+  .where .k { font-size: var(--fs-s); color: var(--muted); margin-left: 4px; }
+  .where .n { color: var(--muted); font-size: var(--fs-m); }
+  .where h4 { margin: 8px 0 2px; font-size: var(--fs-m); color: var(--muted); font-weight: 700; }
+  .where h4.v { color: var(--ok); }
+  .facts { grid-column: 1 / -1; font-size: var(--fs-m); color: var(--muted); margin-top: 2px; }
+  .facts b { color: var(--text); font-weight: 600; }
+  .empty { color: var(--muted); text-align: center; padding: 32px; }
+  details.about { margin-top: 32px; color: var(--muted); max-width: 80ch; }
+  details.about summary { cursor: pointer; }
+  details.about summary:hover { color: var(--text); }
+  details.about p { margin: 8px 0; }
+  details.about b { color: var(--text); }
+
+  /* ---------------------------------------------------------------- Analyze tab */
+  .an-title { font-size: var(--fs-xl); margin: 0 0 4px; }
+  .an-intro { margin: 2px 0 16px; max-width: 110ch; }
+  .an-cols { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.2fr) minmax(0, .9fr); gap: 0; }
+  .an-cols > div { padding: 0 24px; border-left: 1px solid var(--line-soft); }
+  .an-cols > div:first-child { padding-left: 0; border-left: 0; }
+  @media (max-width: 1000px) { .an-cols { grid-template-columns: 1fr; gap: 16px; } .an-cols > div { padding: 0; border: 0; } }
+  .an-cols h3 { font-size: var(--fs-l); color: var(--text); margin: 0 0 8px; }
+  .an-field { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-m); color: var(--muted); margin-top: 12px; }
+  .an-field select, .an-field input { width: 100%; }
+  .an-cols fieldset { border: 0; padding: 0 0 0 24px; margin: 2px 0 6px; }
+  .an-cols fieldset:disabled { opacity: .45; }
+  .an-blurb { font-size: var(--fs-m); color: var(--muted); margin: 6px 0 0; min-height: 2.9em; }
+  .an-src { font-size: var(--fs-m); color: var(--muted); margin-top: 8px; }
+  .an-src .warn { color: var(--warn); }
+  .an-build { margin-top: 16px; }
+  .an-build .hint { margin: 6px 0 0; }
+  .an-go { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; margin-top: 16px; }
+  .an-batch { margin-top: 16px; }
+  .an-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .an-head h3 { margin: 0; font-size: var(--fs-xl); }
+  .an-opts { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+  .an-prog { height: 4px; background: var(--line); border-radius: 999px; overflow: hidden; margin: 8px 0 6px; }
+  .an-prog i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+  .an-prog.done i { background: var(--ok); opacity: .7; }
+  .an-stats { font-size: var(--fs-m); color: var(--muted); display: flex; gap: 12px; flex-wrap: wrap; }
+  .an-stats b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .an-acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0 4px; }
+  .an-done { font-size: var(--fs-m); color: var(--ok); }
+  .an-done.bad { color: var(--warn); }
+  .an-how { font-size: var(--fs-m); color: var(--muted); margin: 6px 0 0; }
+  .an-how ol { margin: 4px 0 0; padding-left: 20px; }
+  table.an-t td.grid { width: 34%; min-width: 180px; }
+  @media (max-width: 960px) { table.an-t td.grid { width: 42%; min-width: 0; max-width: 0; } table.an-t td.nw { white-space: normal; } }
+  .gstrip { display: flex; height: 20px; border-radius: 999px; overflow: hidden; background: var(--line); }
+  .gstrip i { font-style: normal; font-size: var(--fs-s); font-weight: 600; line-height: 20px; color: var(--on-color); text-align: center; white-space: nowrap;
+              overflow: hidden; border-right: 2px solid var(--panel); background: var(--e-easy); }
+  .gstrip i:last-child { border-right: 0; }
+  .pstrip { display: flex; height: 20px; border-radius: 12px 12px 0 0; overflow: hidden; background: var(--line); }
+  .pstrip i { font-style: normal; font-size: var(--fs-xs); font-weight: 600; line-height: 20px; color: #fff; text-align: center; white-space: nowrap;
+              overflow: hidden; border-right: 1px solid rgba(0,0,0,.35); }
+  .pstrip i:last-child { border-right: 0; }
+  .pstrip i.Intro { background: #305aff; } .pstrip i.Up { background: #c98500; } .pstrip i.Chorus { background: #d62a2a; }
+  .pstrip i.Up, .pstrip i.Down, .gp-kind.Up, .gp-kind.Down { color: var(--screen); }
+  .pstrip i.Down { background: #0090c4; } .pstrip i.Outro { background: #7a52c4; }
+  .vline { position: relative; height: 5px; background: var(--line); border-radius: 0 0 12px 12px; overflow: hidden; }
+  .vline i { position: absolute; top: 0; bottom: 0; background: #e63cc8; }
+  .gmeta { font-size: var(--fs-s); color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .gstrip i.s1 { background: var(--e-calm); } .gstrip i.s2 { background: var(--e-groove); } .gstrip i.s3 { background: var(--e-high); }
+  .gnote { font-size: var(--fs-s); color: var(--warn); }
+
+  /* ---------------------------------------------------------------- the player: a deck screen docked at the bottom */
+  #gp { position: fixed; left: 0; right: 0; bottom: 0; z-index: 50; background: var(--panel); border-top: 1px solid var(--line);
+        border-radius: 24px 24px 0 0; box-shadow: var(--dock-shadow); padding: 12px 24px 12px; }
+  #gp canvas { touch-action: none; -webkit-user-select: none; user-select: none; display: block; width: 100%; border-radius: 16px; background: var(--screen); }
+  #gp-zoom { cursor: grab; box-shadow: 0 0 0 1px var(--line-soft); }
+  #gp-over { margin-top: 8px; cursor: pointer; }
+  .gp-top { display: flex; align-items: baseline; gap: 16px; margin-bottom: 8px; }
+  .gp-title { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-m); }
+  .gp-title b { font-size: var(--fs-xl); margin-right: 6px; }
+  .gp-title span { color: var(--muted); }
+  .gp-info { flex: 1; font-size: var(--fs-m); color: var(--muted); white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; }
+  .gp-info b { color: var(--text); font-size: var(--fs-xl); vertical-align: -1px; }
+  .gp-kind { color: #fff; padding: 1px 8px; border-radius: 999px; font-weight: 600; }
+  .gp-voc { color: var(--vocal); }
+  .gp-x { font-size: var(--fs-l); }
+  .gp-ctl { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-top: 8px; font-size: var(--fs-m); }
+  .gp-ctl button { padding: 4px 12px; }
+  .gp-ctl button.primary { font-size: var(--fs-b); }
+  .gp-play { min-width: 58px; }
+  .gp-sep { width: 1px; height: 18px; background: var(--line); margin: 0 8px; }
+  #gp-zoomtxt { color: var(--muted); min-width: 30px; text-align: center; font-variant-numeric: tabular-nums; }
+  .gp-click { margin: 0; }
+  .gp-mode { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  .gp-mode select { font-size: var(--fs-m); padding: 4px 8px; }
+  .gp-edit { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+  .gp-edit button { padding: 4px 8px; font-size: var(--fs-m); }
+  #gp-snap { min-width: 98px; }
+  .gp-group { display: inline-flex; gap: 4px; }
+  .gp-lbl { color: var(--muted); font-size: var(--fs-m); font-weight: 700; margin-right: 4px; }
+  #gp-bpm { width: 74px; padding: 4px 6px; font-size: var(--fs-m); font-variant-numeric: tabular-nums; }
+  .gp-status { color: var(--muted); font-size: var(--fs-m); margin-left: 6px; }
+  .gp-ed { color: var(--warn); }
+  /* hot cue pads: each lit in its cue's colour; empty pads are a dashed outline */
+  .gp-cues { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+  .gp-pads { display: flex; gap: 6px; flex-wrap: wrap; }
+  .gp-ctl .gp-pad { display: inline-flex; align-items: center; gap: 6px; min-width: 64px; max-width: 168px; padding: 4px 12px 4px 4px;
+    border-radius: 12px; border: 1px solid transparent; background: color-mix(in srgb, var(--cue) 22%, var(--raise)); color: var(--text); }
+  .gp-pad b { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 8px; background: var(--cue);
+    color: #061526; font-size: var(--fs-m); flex: none; }
+  .gp-pad span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-m); }
+  .gp-ctl .gp-pad:hover { border-color: var(--cue); background: color-mix(in srgb, var(--cue) 34%, var(--raise)); }
+  .gp-ctl .gp-pad.on { border-color: var(--cue); box-shadow: 0 0 0 1px var(--cue); }
+  .gp-ctl .gp-pad.empty { --cue: var(--line); background: none; border: 1px dashed var(--line); min-width: 36px; padding: 4px 6px; color: var(--faint); }
+  .gp-pad.empty b { background: none; color: var(--faint); }
+  .gp-ctl .gp-pad.empty:hover { border-color: var(--accent-line); background: var(--band); }
+  .gp-cuehint { margin-left: 4px; }
+  .gp-cue-ed { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; padding: 8px 12px; border-radius: 16px;
+    background: color-mix(in srgb, var(--cue, var(--accent)) 10%, var(--inset)); border: 1px solid color-mix(in srgb, var(--cue, var(--accent)) 40%, transparent); font-size: var(--fs-m); }
+  .gp-cue-ed[hidden] { display: none; }
+  .gp-cue-ed b { color: var(--cue); font-size: var(--fs-m); }
+  #gp-ce-name { width: 180px; padding: 4px 8px; font-size: var(--fs-m); }
+  .gp-swatches { display: grid; grid-template-columns: repeat(31, 12px); gap: 4px; }
+  .gp-cue-ed .gp-sw { width: 12px; height: 12px; padding: 0; border-radius: 4px; border: 1px solid rgba(0,0,0,.25); }
+  .gp-cue-ed .gp-sw:hover { transform: scale(1.25); border-color: var(--text); }
+  .gp-cue-ed .gp-sw.on { outline: 2px solid var(--text); outline-offset: 1px; }
+  .gp-cue-ed button:not(.gp-sw) { padding: 4px 12px; font-size: var(--fs-m); }
+  /* hot cue loops */
+  .gp-loop-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-basis: 100%; }
+  .gp-cue-ed #gp-ce-loop.on { background: var(--cue); border-color: var(--cue); color: #061526; font-weight: 700; }
+  .gp-loop-ctl { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .gp-loop-ctl[hidden] { display: none; }
+  .gp-loop-presets { display: inline-flex; gap: 4px; }
+  .gp-cue-ed .gp-loop-presets button { min-width: 28px; padding: 2px 8px; font-variant-numeric: tabular-nums; }
+  .gp-cue-ed .gp-loop-presets button.on { background: var(--cue); border-color: var(--cue); color: #061526; font-weight: 700; }
+  .gp-loop-beats { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+  #gp-ce-beats { width: 70px; padding: 2px 6px; font-size: var(--fs-m); font-variant-numeric: tabular-nums; }
+  .gp-loopbadge { font-style: normal; font-size: var(--fs-xs); font-weight: 700; padding: 0 6px; border-radius: 8px;
+    background: color-mix(in srgb, var(--cue) 30%, transparent); color: var(--text); white-space: nowrap; flex: none; }
+  .gp-loopbadge.on { background: var(--cue); color: #061526; }
+  .gp-looping { color: var(--accent); font-weight: 700; }
+  .cline i.loop { padding-right: 16px; }
+  .cline i.loop::after { content: "↻"; position: absolute; right: 3px; }
+  body.gp-open main { padding-bottom: calc(var(--gp-h, 440px) + 40px); }
+  #gp.mini :is(.gp-edit, .gp-cues, .gp-cue-ed) { display: none; }
+  /* hot cue letters along a track's phrase strip in the batch list */
+  .cline { position: relative; height: 14px; margin-top: 2px; }
+  .cline i { position: absolute; top: 0; transform: translateX(-1px); font: 700 var(--fs-xs)/13px var(--body); font-style: normal; color: #061526;
+    background: var(--cue); border-radius: 4px; padding: 0 4px; }
+  .an-edited { background: none; color: var(--warn); border-color: var(--warn); }
+  .an-st { font-size: var(--fs-m); color: var(--muted); white-space: nowrap; }
+  .an-st.error, .an-st.missing { color: var(--err); white-space: normal; }
+  .an-st.analyzing { color: var(--accent); }
+  .an-missing { font-size: var(--fs-m); color: var(--muted); margin-top: 8px; }
+  .an-missing summary { cursor: pointer; }
+  .an-missing ul { margin: 6px 0 0; padding-left: 20px; max-height: 220px; overflow: auto; }
+
+  /* ---------------------------------------------------------------- Stems + Cloud Catch: getting audio in */
+  .intake { position: relative; transition: box-shadow .15s, background-color .15s; }
+  .intake.over { box-shadow: 0 0 0 2px var(--accent), var(--panel-shadow); background: var(--panel-2); }
+  .intake .in-head h2 { margin: 0 0 4px; font-size: var(--fs-2xl); }
+  .intake .in-head p { margin: 0 0 12px; max-width: 70ch; font-size: var(--fs-m); }
+  .in-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+  @media (max-width: 860px) { .in-grid { grid-template-columns: 1fr; } }
+  .in-links textarea { width: 100%; min-height: 92px; }
+  .in-drop { border: 2px dashed var(--line); border-radius: var(--r-row); padding: 12px; display: flex; flex-direction: column;
+             gap: 8px; min-height: 92px; justify-content: center; }
+  .intake.over .in-drop { border-color: var(--accent); background: var(--accent-soft); }
+  .in-drop .lead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--muted); font-size: var(--fs-m); }
+  .in-drop .mark { width: 30px; height: 21px; }
+  .in-search { display: flex; gap: 8px; align-items: center; }
+  .in-search input { flex: 1; min-width: 0; }
+  .in-results { max-height: 248px; overflow: auto; margin-top: 8px; border-radius: var(--r-ctl); }
+  .in-results:empty { display: none; }
+  .in-res { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 8px; align-items: center;
+            padding: 6px 12px; border-radius: var(--r-ctl); cursor: pointer; }
+  .in-res:hover { background: var(--hover-row); }
+  .in-res.off { opacity: .55; cursor: default; }
+  .in-none { padding: 8px 12px; }
+  .in-res .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .in-res .wh { font-size: var(--fs-s); color: var(--muted); white-space: nowrap; }
+  .in-res input { margin: 0; }
+  .in-picked { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .in-picked:empty { display: none; }
+  .in-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; background: var(--raise); border-radius: 999px;
+             padding: 4px 4px 4px 12px; font-size: var(--fs-m); }
+  .in-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46ch; }
+  .in-chip button { border: 0; background: none; padding: 0 6px; color: var(--muted); line-height: 1; font-size: var(--fs-b); }
+  .in-chip button:hover { color: var(--text); }
+  .list-head { margin-top: 24px; }
+
+  /* ---------------------------------------------------------------- Stems: a mixing desk per song */
+  :root { --st-vocals: var(--vocal); --st-drums: #ff8a5c; --st-bass: var(--rb); --st-other: #a68ef5; --st-instrumental: var(--accent); }
+  .st-job { background: var(--panel); border-radius: var(--r-panel); padding: 16px 20px; margin-bottom: 12px; box-shadow: var(--panel-shadow); }
+  .st-top { display: flex; align-items: center; gap: 12px; }
+  .st-title { min-width: 0; flex: 1; }
+  .st-title b { font-family: var(--display); font-weight: 400; font-size: var(--fs-xl); display: block; overflow: hidden;
+                text-overflow: ellipsis; white-space: nowrap; }
+  .st-title small { color: var(--muted); font-size: var(--fs-m); }
+  .st-play { width: 44px; height: 44px; background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .st-play:hover { background: var(--accent-hover); }
+  .st-play svg { width: 18px; height: 18px; fill: currentColor; }
+  .st-time { font-variant-numeric: tabular-nums; color: var(--muted); font-size: var(--fs-m); min-width: 84px; text-align: right; }
+  .st-desk { position: relative; margin-top: 12px; display: grid; gap: 6px; }
+  .st-lane { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 8px; align-items: center; }
+  .st-name { display: flex; align-items: center; gap: 4px; }
+  .st-name b { font-family: var(--display); font-weight: 400; font-size: var(--fs-l); color: var(--ink, var(--c)); flex: 1; }
+  /* names in light mode: deeper than their waveform, so they stay readable on white */
+  [data-theme="light"] [data-lane="vocals"] { --ink: #ba289e; } [data-theme="light"] [data-lane="drums"] { --ink: #a1573a; }
+  [data-theme="light"] [data-lane="bass"] { --ink: #0d786b; } [data-theme="light"] [data-lane="other"] { --ink: #6f5fa4; }
+  .st-name button { width: 24px; height: 24px; padding: 0; border-radius: 8px; font-size: var(--fs-s); font-weight: 700; color: var(--muted); }
+  .st-name button[aria-pressed="true"].m { background: var(--err-soft); color: var(--err); border-color: var(--err); }
+  .st-name button[aria-pressed="true"].s { background: var(--warn); color: var(--accent-ink); border-color: var(--warn); }
+  .st-wave { position: relative; height: 38px; border-radius: 12px; background: var(--inset); overflow: hidden; cursor: pointer; }
+  .st-wave svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .st-wave path { fill: var(--c); opacity: .85; transition: opacity .15s; }
+  .st-lane.quiet .st-wave path { opacity: .18; }
+  .st-lane.quiet .st-name b { opacity: .45; }
+  .st-head { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--text); border-radius: 999px;
+             left: calc(120px + (100% - 120px) * var(--p, 0)); pointer-events: none; opacity: 0; }
+  .st-desk.live .st-head { opacity: .9; }
+  .st-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; font-size: var(--fs-m); color: var(--muted); }
+  .st-foot .spacer { flex: 1; }
+  .st-run { margin-top: 12px; }
+  .st-run .bar { margin: 6px 0 0; height: 6px; border-radius: 4px; }
+  .st-run .stage { font-size: var(--fs-m); color: var(--muted); }
+  .st-err { color: var(--err-text); font-size: var(--fs-m); margin-top: 8px; }
+  @media (max-width: 640px) { .st-lane { grid-template-columns: 1fr; } .st-head { display: none; } }
+
+  /* ---------------------------------------------------------------- Cloud Catch: the set as a timeline */
+  .si-job { background: var(--panel); border-radius: var(--r-panel); padding: 16px 20px; margin-bottom: 12px; box-shadow: var(--panel-shadow); }
+  .si-top { display: flex; gap: 12px; align-items: center; }
+  .si-cover { width: 64px; height: 64px; border-radius: 16px; object-fit: cover; background: var(--inset); flex: none; }
+  .si-title { flex: 1; min-width: 0; }
+  .si-title b { font-family: var(--display); font-weight: 400; font-size: var(--fs-xl); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .si-title small { color: var(--muted); font-size: var(--fs-m); }
+  .si-tally { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .si-tally .have { color: var(--ok); } .si-tally .miss { color: var(--accent); } .si-tally .ids { color: var(--muted); }
+  .si-ribbon { position: relative; height: 34px; margin: 16px 0 4px; border-radius: 12px; background: var(--inset); overflow: hidden; cursor: pointer; }
+  .si-seg { position: absolute; top: 4px; bottom: 4px; border-radius: 8px; background: var(--accent); opacity: .8; min-width: 3px; }
+  .si-seg.have { background: var(--ok); }
+  .si-seg.gap { background: repeating-linear-gradient(135deg, var(--line) 0 5px, transparent 5px 10px); opacity: 1; }
+  .si-seg.posted { background: none; box-shadow: inset 0 0 0 2px var(--accent); opacity: .7; }
+  .si-seg.on { opacity: 1; box-shadow: 0 0 0 2px var(--text); }
+  .si-scan { position: absolute; top: 0; bottom: 0; left: 0; background: var(--accent-soft); pointer-events: none; }
+  .si-head { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--text); left: calc(var(--p, 0) * 100%);
+             pointer-events: none; display: none; }
+  .si-ribbon.live .si-head { display: block; }
+  .si-axis { display: flex; justify-content: space-between; font-size: var(--fs-s); color: var(--faint); font-variant-numeric: tabular-nums; }
+  .si-key { display: flex; gap: 12px; flex-wrap: wrap; font-size: var(--fs-s); color: var(--muted); margin-top: 4px; }
+  .si-key i { background: var(--accent); display: inline-block; width: 10px; height: 10px; border-radius: 4px; margin-right: 4px; vertical-align: -1px; }
+  .si-key i.have { background: var(--ok); }
+  .si-key i.gap { background: repeating-linear-gradient(135deg, var(--line) 0 3px, transparent 3px 6px); }
+  .si-key i.posted { background: none; box-shadow: inset 0 0 0 2px var(--accent); }
+  .si-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+  .si-actions .spacer { flex: 1; }
+  .si-list { margin-top: 12px; border-top: 1px solid var(--line-soft); }
+  .si-sound { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+  .si-sound h3 { font-family: var(--display); font-weight: 400; font-size: var(--fs-l); margin: 0 0 4px; }
+  .si-sound .hint { display: block; margin-bottom: 8px; }
+  .snd-row { display: grid; grid-template-columns: 3.2rem auto minmax(0, 1fr) auto; gap: 2px 12px; align-items: center; padding: 6px 0;
+    border-bottom: 1px solid var(--line-soft); }
+  .snd-score { font-variant-numeric: tabular-nums; font-size: var(--fs-b); color: var(--accent); }
+  .snd-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .snd-row small { color: var(--muted); font-size: var(--fs-m); display: block; }
+  .snd-id { margin-top: 4px; font-size: var(--fs-m); color: var(--muted); }
+  .si-row { display: grid; grid-template-columns: 58px 40px minmax(0, 1fr) minmax(0, 15rem); gap: 4px 12px; align-items: start;
+            padding: 8px 4px; border-bottom: 1px solid var(--line-soft); }
+  .si-row.on { background: var(--hover-row); border-radius: var(--r-ctl); }
+  .si-t { font-variant-numeric: tabular-nums; color: var(--muted); font-size: var(--fs-m); padding-top: 2px; border: 0; background: none;
+          text-align: left; padding-left: 0; }
+  .si-t:hover { color: var(--accent); background: none; }
+  .si-art { width: 40px; height: 40px; border-radius: 12px; object-fit: cover; background: var(--inset); }
+  .si-art.gap { display: grid; place-items: center; color: var(--faint); font-family: var(--display); font-size: var(--fs-l); }
+  .si-song b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .si-song small { color: var(--muted); font-size: var(--fs-m); }
+  .si-tags { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+  .si-tags .warn { border-color: var(--warn); color: var(--warn); }
+  .si-tags .ok { border-color: var(--ok-line); color: var(--ok); }
+  .si-have { font-size: var(--fs-m); }
+  .si-have .yes { color: var(--ok); font-weight: 600; }
+  .si-have .alt { color: var(--warn); }
+  .si-have .no { color: var(--accent); font-weight: 600; }
+  .si-have ul { list-style: none; margin: 4px 0 0; padding: 0; color: var(--muted); }
+  .si-have li { display: flex; align-items: baseline; gap: 4px; }
+  .si-have li .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .si-have li button { padding: 0 4px; flex: none; }
+  .si-have .where { margin-top: 4px; }
+  .si-have .dl-note { color: var(--muted); margin-top: 4px; }
+  .si-err { color: var(--err-text); font-size: var(--fs-m); margin-top: 8px; }
+  .si-run { margin-top: 8px; font-size: var(--fs-m); color: var(--muted); }
+  .si-posted { font-size: var(--fs-m); color: var(--muted); margin-top: 6px; }
+  @media (max-width: 760px) { .si-row { grid-template-columns: 52px minmax(0, 1fr); } .si-art, .si-art.gap { display: none; }
+                              .si-have { grid-column: 2; } }
+  /* ---------------------------------------------------------------- genre bubbles */
+  .gpick { position: absolute; z-index: 50; width: min(430px, calc(100vw - 16px)); background: var(--panel); border-radius: 16px;
+           padding: 12px; box-shadow: 0 16px 40px rgba(3,12,24,.45), inset 0 0 0 1px var(--line); }
+  .gpick input { width: 100%; }
+  .gp-list { max-height: 300px; overflow: auto; margin-top: 8px; }
+  .gp-sec { font-size: var(--fs-m); color: var(--muted); margin: 8px 0 6px; }
+  .gpick .chip.sug { border-color: var(--accent); color: var(--text); }
+  .gp-foot { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+
+  /* ---------------------------------------------------------------- History: a calendar per part of the app */
+  body.hist-open { overflow: hidden; }
+  .hist-wrap[hidden] { display: none; }
+  .hist-wrap { position: fixed; inset: 0; z-index: 60; background: rgba(3,12,24,.55); display: grid; place-items: center; padding: 24px; }
+  [data-theme="light"] .hist-wrap { background: rgba(14,42,71,.28); }
+  .hist { width: min(1040px, 100%); max-height: min(760px, 100%); display: flex; flex-direction: column; background: var(--panel);
+          border-radius: var(--r-panel); box-shadow: 0 24px 60px rgba(3,12,24,.45); overflow: hidden; }
+  .hist-head { display: flex; align-items: center; gap: 12px; padding: 16px 24px 12px; border-bottom: 1px solid var(--line-soft); flex-wrap: wrap; }
+  .hist-head h2 { margin: 0; font-size: var(--fs-2xl); }
+  .hist-head .hist-x { margin-left: auto; }
+  .hist-body { display: grid; grid-template-columns: 320px minmax(0, 1fr); min-height: 0; flex: 1; }
+  @media (max-width: 760px) { .hist-body { grid-template-columns: 1fr; overflow: auto; } }
+  .cal { padding: 16px 20px; border-right: 1px solid var(--line-soft); }
+  .cal-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+  .cal-month { font-family: var(--display); font-weight: 400; font-size: var(--fs-xl); }
+  .cal-nav { width: 34px; height: 34px; padding: 0; border-radius: 50%; font-size: var(--fs-xl); line-height: 1; }
+  .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+  .cal-dow { font-size: var(--fs-s); color: var(--faint); text-align: center; padding-bottom: 2px; }
+  .cal-day { position: relative; aspect-ratio: 1; padding: 0; border-radius: 12px; border: 1px solid transparent;
+             background: var(--inset); color: var(--muted); display: grid; place-items: center; font-variant-numeric: tabular-nums; }
+  .cal-day span { font-size: var(--fs-m); line-height: 1; }
+  .cal-day.has span { transform: translateY(-4px); }
+  .cal-day.has { color: var(--text); background: color-mix(in srgb, var(--accent) calc(var(--heat) * 50%), var(--inset)); }
+  .cal-day.has span { font-weight: 700; }
+  .cal-day i { position: absolute; left: 0; right: 0; bottom: 4px; font-style: normal; font-size: var(--fs-xs); line-height: 1;
+               color: var(--text); opacity: .8; text-align: center; font-variant-numeric: tabular-nums; }
+  .cal-day.today { border-color: var(--accent-line); }
+  .cal-day.on { border-color: var(--text); box-shadow: 0 0 0 1px var(--text); }
+  .cal-day:hover { border-color: var(--accent); background-color: color-mix(in srgb, var(--accent) calc(var(--heat) * 50% + 10%), var(--inset)); }
+  .cal-today { margin-top: 8px; padding-left: 0; }
+  @media (max-width: 760px) { .cal-day { aspect-ratio: auto; height: 36px; } .cal-day.has span { transform: translateY(-6px); } .cal-day i { bottom: 3px; } }   /* leaves room for the songs below */
+  .hist-day { padding: 16px 24px; overflow: auto; min-height: 0; }
+  .hist-date { margin: 0 0 8px; font-size: var(--fs-xl); }
+  .hist-item { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; gap: 4px 12px; align-items: start;
+               padding: 8px 0; border-bottom: 1px solid var(--line-soft); }
+  .hist-time { color: var(--muted); font-size: var(--fs-m); font-variant-numeric: tabular-nums; padding-top: 2px; }
+  .hist-main b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hist-main small { color: var(--muted); font-size: var(--fs-m); }
+  .hist-acts { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: center; margin-top: 4px; font-size: var(--fs-m); }
+  .hist-acts .link { padding: 2px 12px; font-size: var(--fs-m); }
+  .hist-acts a.link { color: var(--accent); text-decoration: none; }
+  .hist-st.ok { color: var(--ok); } .hist-st.bad { color: var(--err); } .hist-st.lock { color: var(--lock); }
+  .hist-err { color: var(--err-text); font-size: var(--fs-m); width: 100%; }
+  .hist-tracks { width: 100%; } .hist-tracks summary { cursor: pointer; color: var(--muted); }
+  .hist-tracks ol { margin: 6px 0 0; padding-left: 24px; max-height: 260px; overflow: auto; }
+  .hist-top { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ---------------------------------------------------------------- open and close: fade in and rise 8px, fade out quicker.
+     Only panels that stay put: lists that redraw themselves would flicker. Reduce Motion keeps the fades, drops all movement. */
+  :root { --rise: 8px; }
+  .hist-wrap, .hist, #gp, #settings, .fb-form, .rt, .gpick {
+    transition: opacity .18s ease-out, transform .18s cubic-bezier(.16, 1, .3, 1), display .18s allow-discrete, overlay .18s allow-discrete; }
+  .hist-wrap[hidden], #gp[hidden], #settings:not(.open), .fb-form[hidden], .rt:not([open]) { opacity: 0; pointer-events: none; transition-duration: .12s; }
+  .hist-wrap[hidden] .hist, #gp[hidden], .rt:not([open]) { transform: translateY(var(--rise)); transition-duration: .12s; }
+  @starting-style {
+    .hist-wrap, #gp, #settings.open, .fb-form, .rt[open], .gpick { opacity: 0; }
+    .hist, #gp, .rt[open], .gpick { transform: translateY(var(--rise)); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :root { --rise: 0px; }
+    .bar > i, .an-prog i, .jbubble { transition: none; }
+    button:active { transform: none; }
+  }
+</style>
+</head>
+<body>
+<dialog class="rt" id="rt" aria-labelledby="rt-title">
+  <div id="rt-body"></div>
+</dialog>
+<dialog class="rt keys" id="keys" aria-labelledby="keys-title">
+  <h2 id="keys-title">Keyboard shortcuts</h2>
+  <p>Click a shortcut, then press the keys you'd like. Single keys are ignored while you're typing.</p>
+  <div id="keys-list"></div>
+  <p id="keys-msg" role="status"></p>
+  <div class="row"><button class="primary" id="keys-close">Done</button><button class="link" id="keys-reset">Reset all</button></div>
+</dialog>
+<dialog class="rt helpbox" id="help" aria-labelledby="help-title">
+  <div class="help-head"><h2 id="help-title">Help</h2>
+    <input type="search" id="help-q" placeholder="Search" aria-label="Search the help">
+    <button id="help-x">Done</button></div>
+  <div class="help-cols">
+    <nav id="help-nav" aria-label="Topics"></nav>
+    <div id="help-body" tabindex="0" role="document"></div>
+  </div>
+</dialog>
+<dialog class="rt" id="welcome" aria-labelledby="welcome-title">
+  <h2 id="welcome-title">Welcome to Cloud9Music</h2>
+  <p>Three quick things and you're ready. Skip any of them: they're all in the app too.</p>
+  <ol class="steps">
+    <li><b>Your music</b><p>Pick a folder of songs you already have. Nothing in it is moved or changed.</p>
+      <button id="wl-folder">Choose a folder…</button> <span id="wl-folder-ok" role="status"></span></li>
+    <li><b>Your DJ library</b><p id="wl-lib" role="status">Looking for rekordbox and Serato…</p>
+      <button id="wl-xml" hidden>Choose a rekordbox export…</button></li>
+    <li><b>Try one song</b><p>Cloud9Music finds its BPM, key, beat grid and hot cues. Or paste a link and download one.</p>
+      <button class="primary" id="wl-song">Analyze a song…</button> <button id="wl-link">Paste a link</button>
+      <p class="bad" id="wl-msg" role="alert"></p></li>
+  </ol>
+  <p>Your downloads go to the Cloud9Music folder inside Downloads.</p>
+  <div class="row"><button class="link" id="wl-x">Skip for now</button></div>
+</dialog>
+<dialog class="rt" id="restore" aria-labelledby="rs-title">
+  <h2 id="rs-title">Restore from a backup</h2>
+  <p id="rs-what" role="status"></p>
+  <p>Your music files and your rekordbox and Serato libraries aren't touched. What you have in Cloud9Music now is kept, so you can undo this.</p>
+  <p class="bad" id="rs-msg" role="alert"></p>
+  <div class="row"><button class="primary" id="rs-go" hidden>Restore and quit</button><button id="rs-choose">Choose a backup…</button><button id="rs-undo" hidden>Undo the last restore and quit</button><button class="link" id="rs-x">Cancel</button></div>
+</dialog>
+<dialog class="rt" id="crash" aria-labelledby="crash-title">
+  <h2 id="crash-title">Cloud9Music closed unexpectedly last time</h2>
+  <p>Would you like to send a report, so it can be fixed? Nothing is sent unless you press Send. This is all of it, along with the app version and macOS version:</p>
+  <pre id="crash-text" tabindex="0"></pre>
+  <p class="bad" id="crash-msg" role="alert"></p>
+  <div class="row"><button class="primary" id="crash-send">Send</button><button id="crash-no">Don't send</button></div>
+</dialog>
+<main>
+  <p class="newer" id="newer" role="status" hidden></p>
+  <div class="apphead">
+    <h1><svg class="mark" viewBox="0 0 40 28" aria-hidden="true"><path d="M10 25H30A6 6 0 0 0 31.5 13.2A9 9 0 0 0 14.6 10.6A7.5 7.5 0 0 0 10 25Z"/></svg>Cloud9Music</h1>
+    <span class="ver" id="app-ver" title="Beta: being tested by a small group of DJs before the full release."></span>
+    <nav class="tabs" role="tablist" aria-label="Main">
+      <button role="tab" id="t-download" data-tab="download" class="on" aria-selected="true" aria-controls="tab-download">Download</button>
+      <button role="tab" id="t-playlists" data-tab="playlists" aria-selected="false" aria-controls="tab-playlists">Playlists</button>
+      <button role="tab" id="t-analyze" data-tab="analyze" aria-selected="false" aria-controls="tab-analyze">Analyze &amp; Prep</button>
+      <button role="tab" id="t-stems" data-tab="stems" aria-selected="false" aria-controls="tab-stems">Stems</button>
+      <button role="tab" id="t-setid" data-tab="setid" aria-selected="false" aria-controls="tab-setid">Cloud Catch</button>
+    </nav>
+    <button type="button" class="theme-btn" id="theme-btn" aria-label="Light mode" aria-pressed="false" title="Switch to light mode">
+      <svg class="moon" viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 12.6A6.5 6.5 0 0 1 7.4 4.5a6.5 6.5 0 1 0 8.1 8.1Z"/></svg>
+      <svg class="sun" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.6"/><path d="M10 1.8v2.4M10 15.8v2.4M1.8 10h2.4M15.8 10h2.4M4.2 4.2l1.7 1.7M14.1 14.1l1.7 1.7M4.2 15.8l1.7-1.7M14.1 5.9l1.7-1.7"/></svg>
+    </button>
+  </div>
+  <section id="tab-download" role="tabpanel" aria-labelledby="t-download">
+  <div class="top">
+  <p class="sub">Paste YouTube, SoundCloud, Spotify or Apple Music links: single tracks, playlists, sets or albums. One link per line.
+     Spotify and Apple Music songs are found on YouTube and downloaded from there.</p>
+
+  <div class="card">
+    <textarea id="urls" aria-label="Links to download" placeholder="https://www.youtube.com/watch?v=...&#10;https://soundcloud.com/artist/sets/...&#10;https://open.spotify.com/playlist/...&#10;https://music.apple.com/us/album/..." autofocus></textarea>
+    <div class="row">
+      <div class="seg" role="radiogroup" aria-label="Output format">
+        <label><input type="radio" name="fmt" value="mp3" checked><span>MP3 320 kbps</span></label>
+        <label><input type="radio" name="fmt" value="original"><span>Original audio (no re-encode)</span></label>
+      </div>
+      <div class="spacer"></div>
+      <button class="primary" id="go">Download</button>
+    </div>
+    <div class="msg" id="msg"></div>
+  </div>
+
+  <div class="card" id="settings">
+    <h2>Best quality: sign in through your browser</h2>
+    <p>Pick the browser where you're signed in to YouTube and/or SoundCloud. The app reads that sign-in
+       (kept in memory, never saved) so it can get:</p>
+    <p>• <b>SoundCloud original upload files</b> (often WAV or 320 MP3) when the artist allows downloads<br>
+       • <b>SoundCloud Go+</b> 256 kbps streams, if you subscribe<br>
+       • <b>YouTube Premium / YouTube Music Premium</b> 256 kbps audio, if you subscribe<br>
+       • Age-restricted videos, with fewer "confirm you're not a bot" blocks<br>
+       • Posts on Instagram, TikTok, X, Facebook, Twitch and Mixcloud that only show when you're signed in (Stems, Cloud Catch)</p>
+    <div class="row">
+      <select id="browser"><option value="">Off (not signed in)</option></select>
+      <button id="save-browser">Connect</button>
+      <span id="signin-state" class="no"></span>
+    </div>
+    <div class="status-row" id="signin-status"></div>
+    <p>Chrome, Brave and Edge show a one-time macOS Keychain prompt. Choose <b>Always Allow</b>.
+       Safari needs Terminal to have Full Disk Access. Heavy downloading on a signed-in YouTube account can get
+       it temporarily rate-limited.</p>
+    <h2 class="second">Locked SoundCloud tracks</h2>
+    <label class="check"><input type="checkbox" id="yt-fallback" checked>
+      <span>When a SoundCloud track is locked (DRM or Go+ only), look for the same song on YouTube and download that
+      instead. Only a confident match counts: same artist, same title, same length (±4 s), and no live, cover or remix versions.
+      The artist's own channel and official "Topic" uploads come first. If there's no confident match, the track stays in
+      <b>Didn't download</b> with its buy links.</span></label>
+    <h2 class="second">Explicit lyrics</h2>
+    <label class="check"><input type="checkbox" id="lyrics-check" checked>
+      <span>After each download, listen to the vocals and mark the song <b>Explicit</b> or <b>Clean</b>. The vocals are
+      separated, then Whisper writes down the words on this Mac (about 10-30 s a song; nothing is uploaded). The result
+      is a badge on the song and a tag in the file: the advisory tag Apple Music uses, and Explicit or Clean in
+      <b>Grouping</b>, a column you can show in rekordbox and Serato (a Grouping you typed yourself is never replaced).
+      The first check downloads the lyrics model once (about 480 MB).</span></label>
+    <h2 class="second">Text size</h2>
+    <div class="seg" role="radiogroup" aria-label="Text size">
+      <label><input type="radio" name="text-size" value="normal" checked><span>Default</span></label>
+      <label><input type="radio" name="text-size" value="large"><span>Large</span></label>
+      <label><input type="radio" name="text-size" value="larger"><span>Larger</span></label>
+    </div>
+    <p>Makes everything in the window bigger: text, buttons and waveforms.</p>
+    <h2 class="second">Keyboard shortcuts</h2>
+    <div class="row"><button id="keys-open">Change shortcuts…</button></div>
+    <h2 class="second">Help</h2>
+    <div class="row"><button id="help-open">Open the guide</button></div>
+    <div id="help-us" hidden>
+    <h2 class="second">Help make Cloud9Music better</h2>
+    <div class="row">
+      <button id="fb-bug">Report a bug</button>
+      <button id="fb-idea">Send feedback</button>
+      <button id="rt-open">Rate your genres' energy</button>
+    </div>
+    <form id="fb-form" class="fb-form" hidden>
+      <label class="an-field"><span id="fb-label">What happened?</span>
+        <textarea id="fb-text" rows="5" maxlength="5000"></textarea></label>
+      <label class="an-field">Your email, if you'd like a reply (optional)<input id="fb-contact" type="email" autocomplete="email"></label>
+      <label class="check" id="fb-log-l"><input type="checkbox" id="fb-log" checked>
+        <span>Include the app's recent error log (helps us find the cause). Links, file names and anything in quotes are taken out first.</span></label>
+      <div class="row"><button class="primary" type="submit" id="fb-send">Send</button>
+        <button class="link" type="button" id="fb-cancel">Cancel</button><span id="fb-msg"></span></div>
+    </form>
+    <p>Goes straight to the Cloud9Music team, along with the app version and macOS version. <button class="link" type="button" id="privacy-open">Privacy policy</button></p>
+    </div>
+  </div>
+  </div>
+
+  <div class="toolbar">
+    <span>Saving to <strong id="folder">…</strong> /</span>
+    <select id="dest" aria-label="Save to" title="Where this session's downloads go. A dated folder gets its genres added to the name once its tracks are analyzed."></select>
+    <button class="link" id="open">Open folder</button>
+    <button class="link" data-history="downloads" title="Everything you downloaded, by date">History</button>
+    <div class="spacer"></div>
+    <button class="link" id="toggle-settings">Settings · sign-in: <span id="signin-short">off</span></button>
+    <button class="link" id="update">Update downloader</button>
+    <button class="link" id="clear">Clear finished</button>
+  </div>
+
+  <div class="cols">
+    <section>
+      <div class="col-head"><h2>Downloads</h2><span class="count ok" id="ok-count">0</span></div>
+      <div id="limits" class="limits"></div>
+      <div id="jobs"><div class="empty">No downloads yet.</div></div>
+    </section>
+    <section class="side">
+      <div class="col-head"><h2>Didn't download</h2><span class="count bad" id="miss-count">0</span>
+        <div class="spacer"></div>
+        <button class="link" id="retry-all" style="display:none">Retry all</button>
+        <a class="link" href="/locked" target="_blank">Printable list ↗</a>
+      </div>
+      <div id="missed"><div class="empty">Songs that couldn't download show up here.</div></div>
+    </section>
+  </div>
+
+  <details class="about">
+    <summary>About audio quality</summary>
+    <p>The app always picks the best version the site offers you. In order: the artist's <b>original upload</b>
+       (SoundCloud, when downloads are allowed), then <b>premium 256 kbps</b> streams (YouTube Premium, SoundCloud Go+),
+       then the standard stream (about 130–160 kbps). Each track shows which one it got.</p>
+    <p><b>MP3 320 kbps</b> saves a constant 320 kbps MP3 with title, artist and cover art. Converting can't add detail
+       the source doesn't have, but 320 kbps makes sure nothing more is lost. If the original upload is already an MP3, it's kept as-is.
+       <b>Original audio</b> keeps the source untouched. Lossless WAV/AIFF originals are saved as FLAC, which is identical audio with tags.</p>
+    <p><b>Locked tracks</b> are DRM-protected or Go+-only, and the app can't download them. For each one it lists
+       where to get it properly. It uses the release data the label attached (label, ISRC recording ID, UPC barcode, album)
+       to find the <b>exact recording</b> on iTunes, Deezer and MusicBrainz. It also adds the label's own Buy link, DJ record pool
+       searches (DJcity, BPM Supreme), store searches and the label's page on Beatport.</p>
+  </details>
+  </section>
+
+  <section id="tab-playlists" role="tabpanel" aria-labelledby="t-playlists" hidden>
+    <div class="card build">
+      <h2>Build a set</h2>
+      <p class="hint">Uses your analyzed downloads as the core of the set and fills it from your rekordbox library with tracks that match their vibe: genre, BPM, key, energy, and your own playlists.</p>
+      <div class="form">
+        <label>Set type
+          <select id="b-type"></select></label>
+        <label>Length (min)
+          <span class="stepper">
+            <input id="b-min" type="number" min="5" max="480" step="1" value="60">
+            <span class="arrows">
+              <button type="button" data-step="1" title="Add a minute" aria-label="Add a minute">▲</button>
+              <button type="button" data-step="-1" title="Remove a minute" aria-label="Remove a minute">▼</button>
+            </span>
+          </span></label>
+      </div>
+      <div class="genres-pick"><span class="lbl">Genres</span><div class="genres-col">
+        <div id="b-genres" class="chips"></div>
+        <div class="genre-opts">
+          <span class="hint">Click a genre once to include it, twice to leave it out.</span>
+          <label class="check inline" id="b-strict-row" title="Without this, close genres (like Melodic Techno for Melodic House) and tracks from your set-named playlists (like “Peak time”) can join the set.">
+            <input type="checkbox" id="b-strict"> Only the genres I picked (exact genre tags, no close genres or untagged tracks)</label>
+        </div></div></div>
+      <details class="more" id="b-more">
+      <summary><b>More options</b><span id="b-more-sum"></span></summary>
+      <div class="form">
+        <label class="wide">Describe it (optional)
+          <input id="b-desc" placeholder="e.g. rooftop sunset, melodic house into tech house"></label>
+        <label><span>Buffer <b id="b-buf-v">15</b> min</span>
+          <input id="b-buf" type="range" min="10" max="20" step="1" value="15"></label>
+        <label title="Sets usually play only part of each song. This sets how much of each song counts toward the length, so a 60-minute set gets enough songs.">How much of each song
+          <select id="b-play">
+            <option value="auto">Auto (a mix)</option>
+            <option value="full">Whole songs</option>
+            <option value="most">About three quarters</option>
+            <option value="half">About half</option>
+            <option value="quarter">About a quarter</option>
+          </select></label>
+        <label>BPM (optional)
+          <span class="pair"><input id="b-bpm1" type="number" placeholder="auto" aria-label="Lowest BPM"> – <input id="b-bpm2" type="number" placeholder="auto" aria-label="Highest BPM"></span></label>
+      </div>
+      <div class="genres-pick"><span class="lbl">Keys</span><div class="genres-col">
+        <div id="b-keys" class="keys-grid" role="group" aria-label="Keys"></div>
+        <div class="genre-opts">
+          <span class="pair">Range <select id="b-key1" aria-label="First key number"></select> to <select id="b-key2" aria-label="Last key number"></select></span>
+          <button type="button" class="link" id="b-keys-any">Any key</button>
+          <span class="hint">Click a key once to use it, twice to leave it out. A range picks its minor (A) and major (B) keys.</span>
+        </div></div></div>
+      <div class="energy-pick">
+        <label class="check inline"><input type="checkbox" id="b-en"> Set the energy</label>
+        <span class="en-ctl" id="b-en-ctl">
+          <label>Middle <b id="b-emid-v">6</b>
+            <input id="b-emid" type="range" min="1" max="10" step="0.5" value="6" aria-label="Energy middle"></label>
+          <label>Range ± <b id="b-espan-v">2</b>
+            <input id="b-espan" type="range" min="0.5" max="4.5" step="0.5" value="2" aria-label="Energy range"></label>
+        </span>
+        <span class="en-strip" id="b-en-strip" aria-hidden="true"></span>
+        <span class="hint" id="b-en-sum"></span>
+      </div>
+      <div class="row">
+        <label class="from-pick" title="A folder: the set is every song in it, in the best order, and ideas between them come from your library.">Build from
+          <select id="b-from"><option value="">Your downloads + rekordbox</option><option value="pick">Choose a folder…</option></select></label>
+        <div class="src-mix" title="Where the set's tracks come from. All the way left: only your downloads. All the way right: only your rekordbox library. In between: that share of each.">
+          <span class="lbl">Use tracks from</span>
+          <span class="end dl">Your downloads</span>
+          <input id="b-share" type="range" min="0" max="100" step="10" value="40" aria-label="Your downloads to rekordbox">
+          <span class="end rb">rekordbox</span>
+          <b id="b-share-v">60% downloads · 40% rekordbox</b>
+        </div>
+        <label class="check inline"><input type="checkbox" id="b-disk"> Only tracks whose files are on this Mac or a connected drive</label>
+      </div>
+      </details>
+      <div class="row">
+        <div class="spacer"></div>
+        <span id="b-target" class="hint"></span>
+        <button class="link" data-history="sets" title="Sets you built, by date">Set history</button>
+        <button class="primary" id="b-go">Build set</button>
+      </div>
+      <div id="lib-status" class="libline"></div>
+    </div>
+    <p id="b-said" class="sr-only" role="status"></p>
+    <div id="set-result"></div>
+
+    <div class="card mylib">
+      <div class="col-head"><h2>Your downloads</h2><span class="count" id="m-count">0</span>
+        <span id="m-busy" class="hint"></span>
+        <div class="spacer"></div>
+        <select id="m-days" aria-label="Downloads from"><option value="">All time</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option></select>
+        <select id="m-group" aria-label="Group downloads"><option value="genre">Group by genre</option><option value="key">Group by key</option><option value="bpm">Group by BPM</option><option value="">No groups</option></select>
+        <input id="m-q" placeholder="Search" aria-label="Search your downloads">
+        <button id="m-tags" title="So rekordbox shows them when you import the files">Write BPM, key + genre to tags</button>
+      </div>
+      <div id="m-list"><div class="empty">Loading…</div></div>
+    </div>
+  </section>
+
+  <section id="tab-analyze" role="tabpanel" aria-labelledby="t-analyze" hidden>
+    <div class="card">
+      <h2 class="an-title">Analyze and prep tracks</h2>
+      <p class="hint an-intro">Get beat grids, keys, phrases, vocals, energy and hot cues for many tracks at once. Play a track to fix its grid
+        or cues, then send everything to rekordbox or Serato. Results here don't change the Playlists tab.</p>
+      <div class="an-cols">
+        <div>
+          <h3>Tracks</h3>
+          <div class="seg" role="radiogroup" aria-label="What to analyze">
+            <label><input type="radio" name="an-src" value="folder" checked><span>Download folder</span></label>
+            <label><input type="radio" name="an-src" value="playlist"><span>rekordbox playlist or folder</span></label>
+            <label><input type="radio" name="an-src" value="serato"><span>Serato crate</span></label>
+          </div>
+          <div id="an-folder-box">
+            <label class="an-field">Folder<select id="an-folder"></select></label>
+            <button class="link" id="an-pick">Choose another folder…</button>
+          </div>
+          <div id="an-pl-box" hidden>
+            <label class="an-field">Search<input id="an-pl-q" placeholder="Playlist or folder name"></label>
+            <label class="an-field">Playlist or folder<select id="an-playlist"></select></label>
+          </div>
+          <div id="an-se-box" hidden>
+            <label class="an-field">Crate<select id="an-crate"></select></label>
+          </div>
+          <div class="an-src" id="an-src-info"></div>
+          <div class="an-build">
+            <button id="an-build">Build from a specific folder…</button>
+            <p class="hint">Builds a set from any folder of music on this Mac or an external drive: every song in it, in the best order.</p>
+            <div class="msg" id="an-build-msg" role="status"></div>
+          </div>
+        </div>
+        <div>
+          <h3>Analysis</h3>
+          <label class="check"><input type="checkbox" id="an-bpm" checked> BPM / beat grid</label>
+          <fieldset id="an-grid-opts">
+            <label class="an-field">Analysis mode
+              <select id="an-mode">
+                <option value="normal">Normal: BPM to two decimals</option>
+                <option value="electronic">Electronic music: whole-number BPM</option>
+              </select></label>
+            <p class="an-blurb" id="an-mode-blurb"></p>
+            <label class="an-field">BPM range<select id="an-range"></select></label>
+            <label class="check"><input type="checkbox" id="an-hp" checked> High precision (beats placed on each kick's attack)</label>
+            <label class="check"><input type="checkbox" id="an-cue"> Memory cue on bar 1 (in the rekordbox export)</label>
+          </fieldset>
+          <label class="check"><input type="checkbox" id="an-key" checked> Key</label>
+          <label class="check" id="an-phrase-l"><input type="checkbox" id="an-phrase" checked> Phrase (Intro, Up, Chorus, Down, Outro)</label>
+          <label class="check"><input type="checkbox" id="an-vocal" checked> Vocal (where the vocals are)</label>
+          <label class="check"><input type="checkbox" id="an-energy" checked> Energy (1–10)</label>
+          <label class="check" id="an-cues-l" title="Placed from the beat grid, phrases and vocals: the first beat, counting into the drop every 8 bars, the drop, the breakdown, the second drop and the outro. H stays free. Pads that already hold one of your cues in rekordbox keep yours."><input type="checkbox" id="an-cues" checked> Hot cues A–H (automatic, editable)</label>
+        </div>
+        <div>
+          <h3>When it's done</h3>
+          <label class="check"><input type="checkbox" id="an-tags"> Write BPM and key into the files' tags (replaces what's there)</label>
+          <label class="check"><input type="checkbox" id="an-force"> Analyze again, even tracks already analyzed with these settings</label>
+          <div class="an-go">
+            <button class="primary" id="an-go">Analyze</button>
+            <button class="link" id="an-open-exports">Open the exports folder</button>
+          </div>
+          <div class="msg" id="an-msg"></div>
+        </div>
+      </div>
+    </div>
+    <div id="an-batches"></div>
+  </section>
+
+  <section id="tab-stems" role="tabpanel" aria-labelledby="t-stems" hidden>
+    <div class="card intake" data-intake="stems">
+      <div class="in-head">
+        <h2>Split a song into stems</h2>
+        <p class="hint">Vocals, drums, bass and melody as separate files you can mix on their own. Saved in
+          <b>Cloud9Music / Stems</b>, one folder per song.</p>
+      </div>
+      <div class="in-body"></div>
+      <div class="row in-opts">
+        <div class="seg" role="radiogroup" aria-label="Stems">
+          <label><input type="radio" name="st-mode" value="4" checked><span>4 stems: vocals, drums, bass, melody</span></label>
+          <label><input type="radio" name="st-mode" value="2"><span>2 stems: vocals + instrumental</span></label>
+        </div>
+        <select id="st-format" aria-label="File type">
+          <option value="wav">WAV (lossless)</option>
+          <option value="flac">FLAC (lossless, smaller)</option>
+          <option value="mp3">MP3 320 kbps</option>
+        </select>
+        <div class="spacer"></div>
+        <button class="primary" id="st-go">Split into stems</button>
+      </div>
+      <div class="msg" id="st-msg"></div>
+    </div>
+    <div class="col-head list-head"><h2>Your stems</h2><span class="count" id="st-count">0</span>
+      <span class="hint" id="st-device"></span><div class="spacer"></div>
+      <button class="link" data-history="stems" title="Songs you split, by date">History</button>
+      <button class="link" id="st-open">Open the Stems folder</button>
+      <button class="link" id="st-clear">Clear finished</button></div>
+    <div id="st-jobs"><div class="empty">Songs you split show up here, ready to play stem by stem.</div></div>
+  </section>
+
+  <section id="tab-setid" role="tabpanel" aria-labelledby="t-setid" hidden>
+    <div class="card intake" data-intake="setid">
+      <div class="in-head">
+        <h2>Catch the songs in a set</h2>
+        <p class="hint">Paste a link to a DJ set or drop in a recording. The app listens through it, lists every song with
+          the time it comes in, shows which ones you already have, and where to get the rest.</p>
+      </div>
+      <div class="in-body"></div>
+      <div class="row in-opts">
+        <span class="hint">Songs appear as they're recognized: a first list of an hour-long set takes about 10 minutes, then the app keeps filling in between songs.</span>
+        <div class="spacer"></div>
+        <button class="primary" id="si-go">Catch the songs</button>
+      </div>
+      <div class="msg" id="si-msg"></div>
+    </div>
+    <div class="col-head list-head"><h2>Caught sets</h2><span class="count" id="si-count">0</span><div class="spacer"></div>
+      <button class="link" data-history="catch" title="Sets you caught songs from, by date">History</button></div>
+    <div id="si-limit"></div>
+    <div id="si-jobs"><div class="empty">Sets you catch songs from show up here.</div></div>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+<script src="/static/downloader.js"></script>
+<script src="/static/playlists.js"></script>
+<script src="/static/gridplayer.js"></script>
+<script src="/static/analyze.js"></script>
+<script src="/static/media.js"></script>
+<script src="/static/stems.js"></script>
+<script src="/static/setid.js"></script>
+<script src="/static/history.js"></script>
+<script src="/static/ratetest.js"></script>
+<script src="/static/help.js"></script>
+<script src="/static/backup.js"></script>
+<script src="/static/commands.js"></script>
+</body>
+</html>

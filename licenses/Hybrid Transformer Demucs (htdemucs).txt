@@ -1,0 +1,8 @@
+Demucs's code is under the MIT License (see "demucs" on this page). The trained model isn't covered by that license:
+its author writes that the license of the weights is not clear, because they were trained on music data that is only
+meant for research, and has said they are provided for scientific purposes. The author's own page for this model is
+labeled MIT.
+
+https://github.com/adefossez/demucs#license
+https://github.com/facebookresearch/demucs/issues/327
+https://huggingface.co/adefossez/HTDemucs

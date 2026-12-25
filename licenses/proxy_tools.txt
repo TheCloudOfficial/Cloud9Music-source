@@ -1,0 +1,11 @@
+Its package says MIT; its code says BSD and points to a license file that isn't published with it. The notice in the code:
+
+"""
+    proxy_tools.py
+    ~~~~~~~~~~~~~~~~~~~~~~~~
+
+    Proxy. Extracted from Werkzeug
+
+    :copyright: (c) 2013 by Armin Ronacher (adapted by Jonathan Tushman 2014).
+    :license: BSD, see LICENSE for more details.
+"""
