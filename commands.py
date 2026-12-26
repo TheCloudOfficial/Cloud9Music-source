@@ -12,7 +12,7 @@ MENUS = [
     ("File", [("newSet", "New Set", "cmd+n"), ("openSongs", "Open Songs…", "cmd+o"),
               ("openFolder", "Open Folder…", "cmd+shift+o"), ("RECENT", "Open Recent", ""),
               ("buildFolder", "Build Set from a Folder…", ""), SEP,
-              ("exportSet", "Export Set for rekordbox", "cmd+e"), ("showFolder", "Show in Finder", "cmd+shift+r"), SEP,
+              ("exportSet", "Export rekordbox Playlist", "cmd+e"), ("showFolder", "Show in Finder", "cmd+shift+r"), SEP,
               ("backUp", "Back Up…", ""), ("restore", "Restore from Backup…", "")]),
     ("Edit", [("undo", "Undo", "cmd+z!"), ("redo", "Redo", "cmd+shift+z!"), ("find", "Find…", "cmd+f")]),
     ("View", [("tabDownload", "Download", "cmd+1"), ("tabPlaylists", "Playlists", "cmd+2"),

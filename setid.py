@@ -298,8 +298,8 @@ async def _recognise(j: dict, path: str, duration: float) -> None:
     neighbouring clips heard different songs (or nothing), a clip halfway between them, again and again until
     clips are ~22 s apart there: that sharpens each song's start and catches short ones.
 
-    If recognition says "slow down" (or stops answering), listening pauses and picks up where it left off;
-    it never gives up because of that."""
+    If recognition says "slow down" (or stops answering), listening pauses and picks up where it left off.
+    With no internet it keeps trying at its usual pace."""
     from aiohttp_retry import ExponentialRetry
     from shazamio import Shazam
     from shazamio.client import HTTPClient
@@ -324,6 +324,10 @@ async def _recognise(j: dict, path: str, duration: float) -> None:
                 res, state["hard"] = _parse_match(r), 0
                 break
             except Exception as e:  # noqa: BLE001
+                from downloader import friendly_error
+                if friendly_error(str(e), site=False).startswith("No internet"):     # not a limit: no pause, no giving up
+                    _set(j, stage="No internet connection. Listening continues on its own once it's back.")
+                    continue
                 pause = GATE.limited()
                 state["hard"] += 1
                 if state["hard"] >= 25:
@@ -581,7 +585,7 @@ def _run(jid: str) -> None:
             _work(j)
         except Exception as e:  # noqa: BLE001
             if not _cancelled(j):
-                _set(j, status="error", stage=None, error=faults.report(e))
+                _set(j, status="error", stage=None, error=faults.in_tab(e))
         _save()
 
 
@@ -930,7 +934,7 @@ def _sound_run(j: dict) -> None:
     try:
         _sound_work(j)
     except Exception as e:  # noqa: BLE001
-        said = faults.report(e)
+        said = faults.in_tab(e)
         with CTX["lock"]:
             j["sound"] = {"status": "error", "error": said}
     _save()

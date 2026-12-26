@@ -1,4 +1,5 @@
 """What a failure looks like: the whole story in app.log, one plain sentence in the window."""
+import re
 import sys
 import traceback
 
@@ -15,3 +16,10 @@ def report(e: Exception) -> str:
     else:
         sys.stderr.write("".join(traceback.format_exception(e)))
     return SORRY if isinstance(e, BUGS) else str(e)[:300] or SORRY
+
+
+def in_tab(e: Exception) -> str:
+    """report() for Stems and Cloud Catch: the Download tab's plain sentences, where the button is called Try again."""
+    from downloader import friendly_error
+    said = friendly_error(report(e), site=type(e).__module__.startswith("yt_dlp"))
+    return re.sub(r"\bRetry\b", "try again", re.sub(r"(^|\. )Retry\b", r"\1Try again", said))

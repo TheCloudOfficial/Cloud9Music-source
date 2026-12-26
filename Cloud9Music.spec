@@ -66,8 +66,9 @@ app = BUNDLE(
         "CFBundleDisplayName": "Cloud9Music",
         "CFBundleShortVersionString": APP_VERSION,
         "CFBundleVersion": APP_VERSION,
+        "NSHumanReadableCopyright": "Copyright © 2026 TheCloudOfficial. Free software under the GNU AGPL 3.0.",
         "NSHighResolutionCapable": True,
-        "LSMinimumSystemVersion": "12.0",
+        "LSMinimumSystemVersion": "15.0",   # what Essentia is built for
         "LSApplicationCategoryType": "public.app-category.music",
         # Finder's Open With, and songs dropped on the Dock icon. "Alternate": never takes over from your music player
         "CFBundleDocumentTypes": [{"CFBundleTypeName": "Song", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate",

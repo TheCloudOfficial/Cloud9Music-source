@@ -111,9 +111,12 @@ class Newer(unittest.TestCase):
             self.assertFalse(appupdate.check(DATA, True)["on"])
             get.assert_not_called()
 
+    def test_the_page_it_asks_is_the_one_acknowledgements_links_to(self):
+        self.assertIn(f'href="https://github.com/{appupdate.REPO}"', (ROOT / "static/credits.html").read_text())
+
     def test_newer_as_numbers_and_only_our_own_address(self):
         r, _ = self.ask("v1.0.10")
-        self.assertEqual((r["newer"], r["url"]), ("1.0.10", "https://github.com/someone/app/releases/latest"))
+        self.assertEqual((r["newer"], r["url"]), ("1.0.10", "https://cloud9tool.com/cloud9music/"))
         for tag in ("1.0.9", "v1.0.8", "0.9"):
             self.assertIsNone(self.ask(tag, now=True)[0]["newer"], tag)
 
@@ -144,7 +147,7 @@ class Pages(unittest.TestCase):
                 "open.spotify.com": "Spotify", "music.apple.com": "Apple Music", "api.github.com": "GitHub",
                 "api.cloud9musicbeta.com": "our service", "www.youtube.com": "YouTube", "github.com": "GitHub"}
         shops = {"www.traxsource.com", "www.qobuz.com", "www.junodownload.com", "www.djcity.com", "www.beatport.com", "www.amazon.com",
-                 "us.7digital.com", "bandcamp.com", "app.bpmsupreme.com"}      # only links that open in the browser
+                 "us.7digital.com", "bandcamp.com", "app.bpmsupreme.com", "cloud9tool.com"}      # only links that open in the browser
         for f in ROOT.glob("*.py"):
             if f.name.startswith("make_"):
                 continue

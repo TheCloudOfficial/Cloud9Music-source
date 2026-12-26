@@ -93,7 +93,7 @@ import backup  # noqa: E402
 if __name__ == "__main__":      # a restore that's waiting: before app.py opens the files
     backup.apply(Path(os.environ["MD_DATA_DIR"]), Path(os.environ["SETTINGS_FILE"]))
 import app as server  # noqa: E402  (imports yt_dlp, so must come after activate())
-from version import APP_STAGE, APP_VERSION  # noqa: E402
+from version import APP_VERSION  # noqa: E402
 
 
 def _watch_drops(window) -> None:
@@ -113,7 +113,7 @@ def _watch_drops(window) -> None:
         pass
 
 
-BG = {"dark": "#0a1e33", "light": "#f3f9fe"}   # the page's --bg in each theme
+BG = {"dark": "#0a0a0a", "light": "#f5f5f5"}   # the page's --bg in each theme
 
 
 def _blend_titlebar(window, theme: str, follow: bool = False) -> None:
@@ -143,6 +143,21 @@ def _blend_titlebar(window, theme: str, follow: bool = False) -> None:
 
 
 TEXT_SIZES = {"normal": 1.0, "large": 1.12, "larger": 1.25}
+
+
+def _attach_page(window) -> None:
+    """Put the page in the window before it loads. pywebview waits until after, and then VoiceOver never follows the
+    keyboard inside the page."""
+    from PyObjCTools import AppHelper
+    from webview.platforms.cocoa import BrowserView
+
+    def apply():
+        i = BrowserView.instances.get(window.uid)
+        if i and not i.webview.window():
+            i.webview.setValue_forKey_(False, "drawsBackground")   # the window's own color shows until the page does
+            i.window.setContentView_(i.webview)
+            i.window.makeFirstResponder_(i.webview)
+    AppHelper.callAfter(apply)
 
 
 def _text_size(window, size: str) -> None:
@@ -175,10 +190,11 @@ def main() -> None:
     updater.update_in_background(UPDATES, server.YTDLP_VERSION)
 
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True  # store / label links open in your browser
-    title = f"Cloud9Music {APP_STAGE} {APP_VERSION}"   # e.g. "Cloud9Music Beta 1.0"
+    title = f"Cloud9Music {APP_VERSION}"
     window = webview.create_window(title, f"http://127.0.0.1:{port}/", width=1280, height=880,
                                    min_size=(760, 560),
                                    background_color=BG[server.theme_setting()])
+    window.events.shown += lambda: _attach_page(window)
     window.events.loaded += lambda: _watch_drops(window)
     window.events.shown += lambda: _blend_titlebar(window, server.theme_setting(), server.theme_choice() == "auto")
     window.events.shown += lambda: _text_size(window, server.load_settings().get("text_size", "normal"))

@@ -88,9 +88,11 @@ window.GridPlayer = (() => {
       <button data-gp="bar1+" title="Bar 1 one beat later (the beats stay where they are)" aria-label="Bar 1 one beat later">+1 beat</button>
       </span>
       <span class="gp-sep"></span>
+      <span class="gp-group">
       <button data-gp="undo" data-tip="Undo {undo}">Undo</button>
       <button class="link" data-gp="reset" title="Back to the analyzed grid">Reset grid</button>
       <button class="link" data-gp="resetph" title="Back to the worked-out phrases">Reset phrases</button>
+      </span>
     </div>
     <div class="gp-ctl gp-cues">
       <span class="gp-lbl">Hot cues</span>
@@ -143,7 +145,7 @@ window.GridPlayer = (() => {
   const rowPlay = () => document.querySelector(`[data-batch="${CSS.escape(P.bid)}"] .an-play[data-i="${P.i}"]`);
   function showRow() {
     const row = rowPlay()?.closest("tr");
-    if (!row || !row.offsetParent) return;
+    if (!row?.checkVisibility()) return;
     makeRoom();                                        // now, or there's nothing to scroll into yet
     const r = row.getBoundingClientRect(), room = innerHeight - dock.offsetHeight;
     if (r.top < 0 || r.bottom > room) window.scrollBy(0, r.top - Math.max(8, (room - r.height) / 2));
@@ -754,12 +756,12 @@ window.GridPlayer = (() => {
     const t0 = t - P.zoom / 2, t1 = t + P.zoom / 2, pps = w / P.zoom;
     const X = (x) => (x - t0) * pps;
     const top = 18 * dpr, wy = Math.round(top + 4 * dpr), wh = Math.round(h - wy - 10 * dpr);
-    ctx.fillStyle = "#061526"; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "#050505"; ctx.fillRect(0, 0, w, h);
     for (const p of P.t.phrases || []) {
       if (p.end < t0 || p.start > t1) continue;
       const a = Math.max(0, X(p.start)), b = Math.min(w, X(p.end));
       ctx.fillStyle = KIND[p.kind] || "#666"; ctx.globalAlpha = 0.85; ctx.fillRect(a, 0, b - a, top - 2 * dpr); ctx.globalAlpha = 1;
-      if (p.start >= t0) { ctx.fillStyle = p.kind === "Up" ? "#061526" : "#fff"; ctx.font = `600 ${11 * dpr}px system-ui`; ctx.fillText(p.kind, X(p.start) + 4 * dpr, 12 * dpr); }
+      if (p.start >= t0) { ctx.fillStyle = p.kind === "Up" ? "#0a0a0a" : "#fff"; ctx.font = `600 ${11 * dpr}px system-ui`; ctx.fillText(p.kind, X(p.start) + 4 * dpr, 12 * dpr); }
     }
     handles(ctx, P.t.phrases || [], X, 0, top - 2 * dpr, dpr, w);
     if (P.wave) {
@@ -768,7 +770,7 @@ window.GridPlayer = (() => {
         if ((k + 1) * TW < 0) continue;
         ctx.drawImage(tile(k, pps, wh), Math.round(k * TW - px0), wy);
       }
-    } else { ctx.fillStyle = "#9a97b8"; ctx.font = `${12 * dpr}px system-ui`; ctx.fillText("Loading…", 8 * dpr, wy + 20 * dpr); }
+    } else { ctx.fillStyle = "#969696"; ctx.font = `${12 * dpr}px system-ui`; ctx.fillText("Loading…", 8 * dpr, wy + 20 * dpr); }
     const first = Math.max(0, beatIndex(t0));
     ctx.font = `${10 * dpr}px system-ui`;
     for (let k = first; k < P.beats.length && P.beats[k].t <= t1; k++) {
@@ -793,7 +795,7 @@ window.GridPlayer = (() => {
       const x = Math.round(X(q.start)), col = q.rgb || rgbOf(q.color), on = P.cueSel === q.pad;
       ctx.fillStyle = col; ctx.fillRect(x - dpr, wy, 2 * dpr, wh);
       ctx.fillRect(x - dpr, wy, (on ? 16 : 14) * dpr, (on ? 16 : 14) * dpr);
-      ctx.fillStyle = "#061526"; ctx.font = `700 ${10 * dpr}px system-ui`;
+      ctx.fillStyle = col === "#305aff" ? "#fff" : "#000"; ctx.font = `700 ${10 * dpr}px system-ui`;
       ctx.fillText(q.pad, x + 2 * dpr, wy + 11 * dpr);
       if (q.name && P.zoom <= 32) { ctx.fillStyle = col; ctx.font = `600 ${10 * dpr}px system-ui`; ctx.fillText(q.name, x + 17 * dpr, wy + 11 * dpr); }
     }

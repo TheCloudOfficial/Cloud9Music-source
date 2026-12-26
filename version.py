@@ -1,7 +1,7 @@
 """Cloud9Music's version, in one place (the app, its window title and the Mac app's Info.plist read it).
 
 0.x was the Alpha, while the app was being built. Beta 1.0 (2026-11-23) is the first version for testers; fixes count
-up from there (1.0.1, 1.0.2...). Shown as "Beta 1.0" in the window title and the app.
+up to 1.0.1. 1.1 is the first public release. Shown in the window title and the app.
 
 0.1  Downloader: YouTube / SoundCloud links → tagged MP3 or original audio, playlists, best quality picked automatically
 0.2  Browser sign-in for best quality; locked tracks: YouTube fallback, "Where to get it", printable list
@@ -273,10 +273,31 @@ Patch notes (every change bumps the last number; the user guide's "Patch notes" 
         No more beta codes: the app never asks for one and never locks. Reports no longer carry an ID of your Mac
         If the app closed unexpectedly, the next start shows a report and asks. Nothing is sent unless you press Send
         A notice when a newer version is out, with a Download button, and Check for Updates in the Cloud9Music menu
-        (from the first public version on). Nothing installs by itself
+        Nothing installs by itself
+        Signed with an Apple developer certificate and checked by Apple, so it opens like any other app. macOS asks once
+        more whether it may use your Downloads folder and drives. It needs macOS 15 or newer
+        The app's source code is public: Help > Acknowledgements links to it
         Help > Privacy Policy and Help > Acknowledgements, with every license text
         File > Back Up saves grids, hot cues, song analysis, history, the Stems and Cloud Catch lists and settings in one
         file. File > Restore from Backup brings them back, and a restore can be undone
+1.1     New look: black, white and grey, in dark and light. Color is only for DJ data (waveforms, phrases, hot cues, energy,
+        keys, stems). On = filled in, left out = crossed out, messages carry a check, a warning sign or a lock. The app
+        icon matches, and Increase Contrast makes text and outlines stronger
+        Fix: the app opens when macOS doesn't allow the Downloads folder, one drive it can't read no longer empties the
+        lists in Analyze & Prep and Playlists, and a song that can't be saved shows as failed instead of waiting forever
+        Fix: a very long title no longer hides the BPM, key, bar and time in the player; clearer drums and melody
+        waveforms in light mode; Playlists fits the smallest window with larger text; Help shows the topic you're on
+        Better with VoiceOver: it follows the keyboard from the first key press, keeps up when you change
+        pages, reads messages out, and says which song a genre button belongs to
+        Fix: file and folder windows open ready for the keyboard, Esc closes Help and What's New, and slider handles
+        show in light mode
+        Clearer messages when there's no internet, the disk is full, a link isn't supported or macOS blocks a folder,
+        in Stems and Cloud Catch too. Links that couldn't be read have a Retry button
+        The colors for a hot cue are twice the size. Undo, Reset grid and Reset phrases stay together, and the player
+        scrolls when the window is too short for it
+        Cloud Catch says so when there's no internet while it listens, and goes on by itself when it's back
+        The Download button in the notice about a newer version opens cloud9tool.com
+        The privacy policy covers the website too, and the app no longer says Beta
+        Security: Stems only plays and saves files from its own Stems folder, even after restoring a changed backup
 """
-APP_VERSION = "1.0.1"
-APP_STAGE = "Beta"
+APP_VERSION = "1.1"

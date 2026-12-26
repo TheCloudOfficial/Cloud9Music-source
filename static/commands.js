@@ -2,7 +2,7 @@
 // does and when it can be used. The Mac menus call C9Cmd.run, so a menu item, its shortcut and its button do the same.
 // The page gets each key first: one it uses never reaches the menu, so nothing runs twice.
 window.C9Cmd = (() => {
-  const seen = (e) => e && !e.disabled && !e.closest("[inert]") && e.getClientRects().length > 0;
+  const seen = (e) => e && !e.disabled && !e.closest("[inert]") && e.checkVisibility();
   const vis = (s) => { const e = $(s); return seen(e) ? e : null; };
   const tab = () => $(".apphead .tabs button.on").dataset.tab;
   const go = (name) => { if (tab() !== name) $(`[data-tab="${name}"]`).click(); };

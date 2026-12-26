@@ -43,9 +43,12 @@ os.environ["PATH"] = f"{VENV_BIN}{os.pathsep}{os.environ.get('PATH', '')}"
 
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", Path.home() / "Downloads" / "Cloud9Music"))
 _OLD_DOWNLOADS = Path.home() / "Downloads" / "Music Downloader"  # folder name before the rename
-if "DOWNLOAD_DIR" not in os.environ and _OLD_DOWNLOADS.is_dir() and not DOWNLOAD_DIR.exists():
-    _OLD_DOWNLOADS.rename(DOWNLOAD_DIR)  # keep your earlier downloads (and "already in folder" detection)
-DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+try:
+    if "DOWNLOAD_DIR" not in os.environ and _OLD_DOWNLOADS.is_dir() and not DOWNLOAD_DIR.exists():
+        _OLD_DOWNLOADS.rename(DOWNLOAD_DIR)  # keep your earlier downloads (and "already in folder" detection)
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+except OSError as e:  # someone chose Don't Allow when macOS asked about Downloads: the app still has to open
+    print(f"The download folder can't be used: {e}")
 PORT = int(os.environ.get("PORT", "5320"))
 SETTINGS_FILE = Path(os.environ.get("SETTINGS_FILE", ROOT / "settings.json"))
 
@@ -182,7 +185,7 @@ def load_browser_signin(browser: str | None) -> None:
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         if browser == "safari" and ("Operation not permitted" in msg or "PermissionError" in msg):
-            msg = ("macOS blocked access to Safari's cookies. Give Terminal 'Full Disk Access' in "
+            msg = ("macOS blocked access to Safari's cookies. Give Cloud9Music 'Full Disk Access' in "
                    "System Settings → Privacy & Security, then restart the app. Or pick another browser.")
         elif "could not find" in msg.lower() or "no such file" in msg.lower():
             msg = f"Couldn't find {browser.title()} on this Mac (or it has no profile yet)."
@@ -311,13 +314,25 @@ def api_copy():
     return jsonify(ok=True)
 
 
+def downloads_blocked() -> bool:
+    """macOS isn't letting the app into the download folder (Don't Allow, or switched off in System Settings)."""
+    for d in (DOWNLOAD_DIR, DOWNLOAD_DIR.parent):
+        try:
+            os.scandir(d).close()
+        except PermissionError:
+            return True
+        except OSError:
+            pass
+    return False
+
+
 def settings_payload() -> dict:
     return {"browser": auth["browser"], "browsers": BROWSERS, "loading": auth["loading"],
             "youtube_fallback": downloader.youtube_fallback_enabled(),
             "lyrics_check": load_settings().get("lyrics_check", True),
             "youtube": auth["youtube"], "soundcloud": auth["soundcloud"], "error": auth["error"],
             "theme": theme_setting(), "text_size": load_settings().get("text_size", "normal"),
-            "waveform": load_settings().get("waveform", "3band")}
+            "waveform": load_settings().get("waveform", "3band"), "downloads_blocked": downloads_blocked()}
 
 
 @app.get("/api/settings")
@@ -623,7 +638,7 @@ def sound_pool() -> list[dict]:
     """What Cloud Catch's "In this set's sound" picks from: your downloads, and rekordbox tracks whose file is here."""
     out, seen = [], set()
     skip = ("Sets", "Stems", "Beat grids")
-    for p in sorted(DOWNLOAD_DIR.rglob("*")):
+    for p in sorted(DOWNLOAD_DIR.rglob("*")) if os.path.isdir(DOWNLOAD_DIR) else []:
         if mediain.is_audio(str(p)) and not any(x in p.relative_to(DOWNLOAD_DIR).parts for x in skip):
             out.append({"path": str(p), "name": p.stem, "where": "Downloads"})
             seen.add(str(p))
@@ -731,7 +746,7 @@ def api_music_write_tags():
 
 # ---- back up and restore (backup.py): File menu
 def _pick(script: str, *args) -> str:
-    r = subprocess.run(["osascript", "-e", script, *args], capture_output=True, text=True)
+    r = mediain.chooser(script, *args)
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
@@ -742,8 +757,8 @@ def backup_error(e):
 
 @app.post("/api/backup")
 def api_backup():
-    path = _pick('on run argv\nPOSIX path of (choose file name with prompt "Save your Cloud9Music backup" default name (item 1 of argv) '
-                 "default location (path to documents folder))\nend run", f"Cloud9Music Backup {time.strftime('%Y-%m-%d')}.zip")
+    path = _pick('POSIX path of (choose file name with prompt "Save your Cloud9Music backup" default name (item 1 of argv) '
+                 "default location (path to documents folder))", f"Cloud9Music Backup {time.strftime('%Y-%m-%d')}.zip")
     if not path:
         return jsonify(cancelled=True)
     dest = Path(path)
@@ -784,7 +799,7 @@ def api_library_choose():
     """Native file picker for the rekordbox XML export."""
     script = ('POSIX path of (choose file with prompt "Choose your rekordbox library export (.xml)" '
               'of type {"public.xml", "xml"} default location (path to documents folder))')
-    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    r = mediain.chooser(script)
     path = r.stdout.strip()
     if r.returncode != 0 or not path:
         return jsonify(cancelled=True)
@@ -815,7 +830,7 @@ def api_sets_build():
     info = None
     if req.get("folder"):                    # a set from one folder: its songs, in the best order
         folder = Path(str(req["folder"]))
-        if not folder.is_dir():
+        if not os.path.isdir(folder):
             return jsonify(error="That folder isn't there any more. If it's on a drive, connect the drive and try again."), 400
         rows = ANALYZER.scan(folder)
         downloads = [r for r in rows if r.get("bpm")]

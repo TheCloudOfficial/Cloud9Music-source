@@ -44,7 +44,7 @@
             <div class="jbubble e-${cls}${t.energy_estimated ? " est" : ""}" style="top:${y(e)}px"
                  title="Energy ${Number(e).toFixed(1)}: ${name}${t.energy_estimated ? " (estimated)" : ""}">${Math.round(e)}</div>
             ${spotCount[t.uid] ? `<button class="jidea" data-jidea="${esc(t.uid)}" style="top:${plotH - 26}px"
-                 title="${spotCount[t.uid]} ideas for after this song">＋${spotCount[t.uid]} ideas</button>` : ""}
+                 title="${spotCount[t.uid]} idea${spotCount[t.uid] === 1 ? "" : "s"} for after this song">＋${spotCount[t.uid]} idea${spotCount[t.uid] === 1 ? "" : "s"}</button>` : ""}
             <div class="jinfo" style="top:${plotH}px">
               <div class="jnum">#${i + 1} · ${fmtTime(t.start)}</div>
               <div class="jtitle" title="${esc(t.title)}">${esc(t.title)}</div>
@@ -196,7 +196,7 @@
           <td class="num">${t.status === "analyzing" ? '<span class="ta">…</span>' : t.bpm ? t.bpm.toFixed(0) : "–"}</td>
           <td>${t.status === "analyzing" ? "" : keyCell(t)}</td>
           <td>${ebar(t.energy)}</td>
-          <td><button class="gtag${t.genre ? "" : " none"}" data-genre-path="${esc(t.path)}" title="Click to change" aria-haspopup="dialog">${esc(t.genre || "set genre")}</button>
+          <td><button class="gtag${t.genre ? "" : " none"}" data-genre-path="${esc(t.path)}" title="Click to change" aria-label="${esc(`${t.genre || "set genre"}, genre of ${t.title}`)}" aria-haspopup="dialog">${esc(t.genre || "set genre")}</button>
               ${t.genre_source === "itunes" ? '<span class="ta" title="Looked up in the iTunes Store"> · iTunes</span>'
                 : t.genre_source === "sound" ? '<span class="ta" title="Picked from how it sounds, compared with the genres in your library. Click the genre to change it."> · by sound</span>'
                 : t.genre_source === "rekordbox" ? '<span class="ta" title="The same song\'s genre in your rekordbox library"> · rekordbox</span>' : ""}</td>

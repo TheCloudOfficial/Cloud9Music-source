@@ -82,7 +82,7 @@
     const n = `${p.tracks.toLocaleString()} track${p.tracks === 1 ? "" : "s"}`;
     const off = p.on_disk < p.tracks ? ` (${p.on_disk.toLocaleString()} on this Mac)` : "";
     const name = flat ? plPath(p) : "   ".repeat(p.depth) + p.name;
-    if (p.kind === "folder") return `📁 ${name} · ${n} in ${p.lists} playlist${p.lists === 1 ? "" : "s"}${off}`;
+    if (p.kind === "folder") return `▸ ${name} · ${n} in ${p.lists} playlist${p.lists === 1 ? "" : "s"}${off}`;
     if (p.kind === "smart") return `✦ ${name} (intelligent) · ${n}${off}`;
     return `${flat ? "" : "  "}${name} · ${n}${off}`;
   }

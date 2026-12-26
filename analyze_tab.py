@@ -5,6 +5,7 @@ app (where downloads go, the rekordbox library, the settings file).
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ import beatgrid
 import faults
 import gridjobs
 import hotcues
+import mediain
 import rbsend
 import serato
 import waveform
@@ -52,18 +54,18 @@ def _folder_entry(p: Path, label: str | None = None, recursive: bool = True) -> 
 def _folders() -> list[dict]:
     """Download folders, newest first, then folders you picked yourself."""
     root: Path = CTX["download_dir"]
-    out = []
+    out, loose = [], []
     try:
         for p in root.iterdir():
             if p.is_dir() and p.name not in SKIP_FOLDERS and not p.name.startswith("."):
                 out.append(_folder_entry(p))
-    except OSError:
+        loose = gridjobs.audio_files(root, recursive=False)
+    except OSError:                    # not there yet, or macOS said no: the rest of the list still shows
         pass
     out.sort(key=lambda f: -f["modified"])
-    loose = gridjobs.audio_files(root, recursive=False) if root.is_dir() else []
     if loose:
         out.append(_folder_entry(root, "Main folder (files not in a subfolder)", recursive=False) | {"loose": True})
-    picked = [f for f in CTX["load"]().get("grid_folders", []) if Path(f).is_dir()
+    picked = [f for f in CTX["load"]().get("grid_folders", []) if os.path.isdir(f)
               and not any(o["path"] == f for o in out)]
     for f in picked:
         out.append(_folder_entry(Path(f)) | {"picked": True})
@@ -130,12 +132,12 @@ def sources():
 def choose_folder():
     again = (request.get_json(silent=True) or {}).get("path")
     if again:                                      # Open Recent: only a folder picked here before
-        if again not in CTX["load"]().get("grid_folders", []) or not Path(again).is_dir():
+        if again not in CTX["load"]().get("grid_folders", []) or not os.path.isdir(again):
             return jsonify(error="That folder isn't there any more. If it's on a drive, connect it and try again."), 404
         return _picked(again)
     script = ('POSIX path of (choose folder with prompt "Choose a folder of music" '
               'default location (path to music folder))')
-    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    r = mediain.chooser(script)
     path = r.stdout.strip().rstrip("/")
     if r.returncode != 0 or not path or not Path(path).is_dir():
         return jsonify(cancelled=True)
@@ -176,8 +178,8 @@ def _items_for(src: dict) -> tuple[str, dict, list[dict]]:
         return name, {"kind": "files", "label": name}, [
             {"path": p, "xml_path": p, "title": None, "artist": ""} for p in files]
     folder = Path(src.get("path") or "")
-    if not folder.is_dir():
-        raise ValueError("That folder isn't there any more.")
+    if not os.path.isdir(folder):
+        raise ValueError("That folder isn't there any more. If it's on a drive, connect it and try again.")
     loose = folder == CTX["download_dir"]
     files = gridjobs.audio_files(folder, recursive=not loose)
     name = "Main folder" if loose else folder.name

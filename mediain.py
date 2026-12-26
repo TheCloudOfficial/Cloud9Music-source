@@ -213,16 +213,25 @@ def api_search():
     return jsonify(search(request.args.get("q", "")))
 
 
+def chooser(script: str, *args) -> subprocess.CompletedProcess:
+    """Run a macOS file window, in front and with the keyboard. Without the first lines the keyboard stays in the app's own
+    window, so nobody can pick a file without a mouse. args reach the script as argv, never as script text."""
+    return subprocess.run(["osascript", "-e", 'use framework "AppKit"\nuse scripting additions\non run argv\n'
+                           "set me_ to current application's NSApplication's sharedApplication()\n"
+                           "me_'s setActivationPolicy:1\nme_'s activateIgnoringOtherApps:true\n"
+                           f"{script}\nend run", *args], capture_output=True, text=True)
+
+
 @bp.post("/api/media/choose")
 def api_choose():
     """macOS file picker (works in the app window and in a browser tab, since the server is this Mac)."""
     prompt = str((request.get_json(silent=True) or {}).get("prompt") or "Choose audio files")[:200]
     # The prompt reaches AppleScript as an argument (argv), never as script text, so it can't inject code.
-    script = ('on run argv\nset fs to choose file with prompt (item 1 of argv) with multiple selections allowed '
+    script = ('set fs to choose file with prompt (item 1 of argv) with multiple selections allowed '
               'default location (path to music folder)\n'
               'set out to ""\nrepeat with f in fs\nset out to out & POSIX path of f & linefeed\nend repeat\n'
-              'return out\nend run')
-    r = subprocess.run(["osascript", "-e", script, prompt], capture_output=True, text=True)
+              'return out')
+    r = chooser(script, prompt)
     paths = [p for p in r.stdout.splitlines() if p.strip()]
     if r.returncode != 0 or not paths:
         return jsonify(cancelled=True)

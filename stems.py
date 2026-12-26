@@ -230,7 +230,7 @@ def _worker() -> None:
         except KeyboardInterrupt:
             _set(j, status="cancelled", stage=None)
         except Exception as e:  # noqa: BLE001
-            _set(j, status="error", stage=None, error=faults.report(e))
+            _set(j, status="error", stage=None, error=faults.in_tab(e))
         finally:
             shutil.rmtree(CTX["work"] / jid, ignore_errors=True)
             _save_jobs()
@@ -326,11 +326,16 @@ def api_clear():
     return jsonify(ok=True)
 
 
+def _ours(p: str) -> bool:
+    """A file in the Stems folder. A restored backup brings its own list, and its paths could point anywhere."""
+    return Path(p).resolve().is_relative_to(CTX["out_root"].resolve()) and os.path.isfile(p)
+
+
 @bp.get("/api/stems/<jid>/audio/<name>")
 def api_audio(jid, name):
     j = CTX["jobs"].get(jid)
     p = (j or {}).get("stems", {}).get(name)
-    if not p or not os.path.isfile(p):
+    if not p or not _ours(p):
         return jsonify(error="That file isn't there any more (moved, renamed, or its drive was unplugged)."), 404
     return send_file(p, conditional=True)
 
@@ -341,7 +346,7 @@ def merge(j: dict, names: list[str]) -> Path:
     names = [n for n in STEM_NAMES if n in names and n in stems]          # stem order, known names only
     if len(names) < 2:
         raise ValueError("Pick at least two stems to save as one file.")
-    if any(not os.path.isfile(stems[n]) for n in names):
+    if not all(_ours(stems[n]) for n in names):
         raise ValueError("Some stem files were moved or deleted.")
     ext, codec = FORMATS[j["format"]]
     first = Path(stems[names[0]])

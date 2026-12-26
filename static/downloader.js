@@ -1,5 +1,7 @@
 // Download tab: paste links, watch each track download, and the "Didn't download" column (with where to
 // get locked tracks). Cloud Catch reuses whereHTML and onToggle from here.
+// The line under the link box. A plain line is a problem; "note" is a caution, "ok" is good news.
+function say(text, kind = "") { $("#msg").className = "msg " + kind; $("#msg").textContent = text; }
 const LABEL = { queued: "Queued", starting: "Starting…", downloading: "Downloading", converting: "Converting to MP3…",
                 done: "Done", skipped: "Already in folder", error: "Failed", locked: "Locked",
                 searching: "Searching YouTube…", waiting: "Waiting for the site's limit…",
@@ -109,7 +111,8 @@ function missHTML(t, jobTitle) {
 function jobMissHTML(j) {
   return `<div class="miss error">
     <div class="m-title" title="${esc(j.url)}">${esc(j.title)}</div>
-    <div class="t-meta error">Failed</div>
+    <div class="t-meta error">Failed
+      <button class="link" data-retry="${j.id}">Retry</button></div>
     <div class="t-err">${esc(j.error)}</div>
     ${linkRow(j.url)}
   </div>`;
@@ -127,13 +130,13 @@ function renderDest(d) {
 $("#dest").onchange = async (e) => {
   e.target.blur();
   try { renderDest(await api("/api/session", { dest: e.target.value })); }
-  catch (err) { $("#msg").textContent = err.message; destJSON = ""; }
+  catch (err) { say(err.message); destJSON = ""; }
 };
 
 // SoundCloud / YouTube request limits: paused (with a countdown) or pacing a long playlist.
 function limitsHTML(ls) {
   return (ls || []).map((l) => l.state === "paused"
-    ? `<div class="limit"><b>⏸ ${esc(l.site)} is limiting requests.</b> Downloads from ${esc(l.site)} are paused for
+    ? `<div class="limit"><b>${esc(l.site)} is limiting requests.</b> Downloads from ${esc(l.site)} are paused for
        ${fmtDur(l.seconds)}, then continue on their own at a slower pace. Nothing needs retrying.</div>`
     : `<div class="limit"><b>${esc(l.site)}: pacing a long download.</b> Requests are spread out to stay under
        ${esc(l.site)}'s limit, so every track gets through. It takes longer, but nothing will be cut off.</div>`).join("");
@@ -142,7 +145,7 @@ function limitsHTML(ls) {
 function render(data) {
   $("#limits").innerHTML = limitsHTML(data.limits);
   $("#folder").textContent = data.folder;
-  if (data.app_version) $("#app-ver").textContent = `${data.app_stage || ""} ${data.app_version}`.trim();
+  if (data.app_version) $("#app-ver").textContent = data.app_version;
   renderDest(data.dest);
   $("#update").title = "yt-dlp " + data.version;
   let ok = 0;
@@ -182,17 +185,17 @@ async function poll() {
     const data = await api("/api/status");
     const json = JSON.stringify(data);
     if (json !== lastJSON) { lastJSON = json; render(data); }
-  } catch (e) { $("#msg").textContent = "Lost connection to the app. Is it still running?"; }
+  } catch (e) { say("Lost connection to the app. Is it still running?"); }
   setTimeout(poll, 1000);
 }
 
 // ---- actions
 $("#go").onclick = async () => {
-  $("#msg").textContent = "";
+  say("");
   const urls = $("#urls").value, format = document.querySelector("input[name=fmt]:checked").value;
   $("#go").disabled = true;
-  try { const r = await api("/api/download", { urls, format }); $("#urls").value = ""; if (r.note) $("#msg").textContent = r.note; }
-  catch (e) { $("#msg").textContent = e.message; }
+  try { const r = await api("/api/download", { urls, format }); $("#urls").value = ""; if (r.note) say(r.note, "note"); }
+  catch (e) { say(e.message); }
   finally { $("#go").disabled = false; }
 };
 $("#urls").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) $("#go").click(); });
@@ -203,17 +206,16 @@ $("#update").onclick = async () => {
   $("#update").textContent = "Updating…";
   try {
     const r = await api("/api/update", {});
-    $("#msg").style.color = "var(--ok)";
-    $("#msg").textContent = r.installed === r.running ? `The downloader is already up to date (${r.running}).`
-      : `Downloader updated to ${r.installed}. Quit and reopen the app to use it.`;
-  } catch (e) { $("#msg").style.color = ""; $("#msg").textContent = "Update failed: " + e.message; }
+    say(r.installed === r.running ? `The downloader is already up to date (${r.running}).`
+      : `Downloader updated to ${r.installed}. Quit and reopen the app to use it.`, "ok");
+  } catch (e) { say("Update failed: " + e.message); }
   $("#update").textContent = "Update downloader";
 };
 const onClick = (e) => {
   const r = e.target.dataset.retry, f = e.target.dataset.reveal, c = e.target.dataset.copy, x = e.target.dataset.cancel;
-  if (x) { e.target.disabled = true; api("/api/cancel/" + x, {}).catch((err) => { $("#msg").textContent = err.message; }); }
+  if (x) { e.target.disabled = true; api("/api/cancel/" + x, {}).catch((err) => { say(err.message); }); }
   const xt = e.target.dataset.cancelTrack;
-  if (xt) { e.target.disabled = true; api("/api/cancel-track/" + xt, {}).catch((err) => { $("#msg").textContent = err.message; }); }
+  if (xt) { e.target.disabled = true; api("/api/cancel-track/" + xt, {}).catch((err) => { say(err.message); }); }
   if (c) api("/api/copy", { text: c }).then(() => {
     e.target.textContent = "Copied"; setTimeout(() => { e.target.textContent = "Copy"; }, 1500);
   });

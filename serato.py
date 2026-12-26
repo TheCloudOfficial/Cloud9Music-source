@@ -257,7 +257,7 @@ def libraries() -> list[Path]:
     vols = Path("/Volumes")
     for v in sorted(vols.iterdir()) if vols.exists() else []:
         lib = v / "_Serato_"
-        if lib.is_dir() and lib.resolve() != MAIN.resolve():
+        if os.path.isdir(lib) and lib.resolve() != MAIN.resolve():   # False for a drive macOS keeps from the app
             out.append(lib)
     return out
 
@@ -302,7 +302,7 @@ def crate_files(crate_id: str) -> tuple[str, list[str]]:
         raise ValueError("That crate isn't in a Serato library on this Mac or a connected drive.")
     f = root / "Subcrates" / fname
     if not f.is_file():
-        raise ValueError("That crate isn't there any more.")
+        raise ValueError("That crate isn't there any more. Pick another.")
     return f.stem.replace("%%", " › "), [_abs(root, p) for p in crate_tracks(f.read_bytes())]
 
 

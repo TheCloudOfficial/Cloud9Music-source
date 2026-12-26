@@ -1,6 +1,6 @@
 """Is there a newer Cloud9Music? Reads one version number from the app's public GitHub page, at most once a day.
 
-Only ever a notice with a Download button: nothing is downloaded or installed. The button's address is built here,
+Only ever a notice with a Download button: nothing is downloaded or installed. The button's address is written here,
 never taken from the answer.
 """
 from __future__ import annotations
@@ -14,7 +14,8 @@ from pathlib import Path
 import updater
 from version import APP_VERSION
 
-REPO = ""          # "owner/name" of the public page. Empty until it exists: nothing is asked and the menu item is off
+REPO = "TheCloudOfficial/Cloud9Music-source"      # the public page. Empty: nothing is asked and the menu item is off
+PAGE = "https://cloud9tool.com/cloud9music/"       # where the Download button goes
 EVERY = 86400
 
 
@@ -33,7 +34,7 @@ def _newest() -> str:
 
 def check(data_dir: Path, now: bool = False) -> dict:
     """{current, on, newer: "1.1" or None, url}, plus error when it couldn't ask. now: they pressed Check for Updates."""
-    out = {"current": APP_VERSION, "on": bool(REPO), "newer": None, "url": f"https://github.com/{REPO}/releases/latest"}
+    out = {"current": APP_VERSION, "on": bool(REPO), "newer": None, "url": PAGE}
     if not REPO:
         return out
     kept = data_dir / "newest.json"

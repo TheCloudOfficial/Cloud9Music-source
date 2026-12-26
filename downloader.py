@@ -30,7 +30,7 @@ import mediain
 import pacing
 import streamlinks
 from sources import _norm, clean_title, find_sources, guess_artist_title
-from version import APP_STAGE, APP_VERSION
+from version import APP_VERSION
 
 bp = Blueprint("downloader", __name__)
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "3"))
@@ -124,15 +124,25 @@ def new_track(job_id: str, url: str, title: str, folder: Path) -> dict:
     return t
 
 
-def friendly_error(msg: str) -> str:
+def friendly_error(msg: str, site: bool = True) -> str:
+    """One plain sentence. `site` False: the audio is a file of the user's, so no site can be to blame."""
     m = msg.lower()
+    if any(x in m for x in ("failed to resolve", "nodename nor servname", "network is unreachable", "no route to host")):
+        return "No internet connection. Check it, then Retry."
+    if "no space left on device" in m:
+        return "The disk is full. Free up some space, then Retry."
+    if "operation not permitted" in m:                # macOS, not the folder's own permissions ("permission denied")
+        return ("macOS isn't letting Cloud9Music use this folder. Allow it in System Settings › Privacy & Security › "
+                "Files & Folders, then Retry.")
+    if not site:
+        return msg
     if "429" in m or "too many requests" in m:
         return "The site is limiting requests right now. Retry in a few minutes."
     if "sign in to confirm your age" in m or "age-restricted" in m:
         return "Age-restricted: connect your browser sign-in in Settings, then Retry."
     if "private video" in m:
         return "This video is private."
-    if "video is unavailable" in m or "track is unavailable" in m or "404" in m:
+    if "video unavailable" in m or "video is unavailable" in m or "track is unavailable" in m or "404" in m:
         return "Unavailable: it was deleted, made private, or the link is wrong."
     if "not available in your country" in m or ("geo" in m and "restrict" in m):
         return "Blocked in your region."
@@ -142,6 +152,10 @@ def friendly_error(msg: str) -> str:
         return "YouTube bot check. Connect your browser sign-in in Settings, or wait a while and Retry."
     if "unable to extract" in m or "nsig" in m or "signature" in m:
         return "The site changed. Click Update downloader, then Retry."
+    if "error 403" in m:
+        return "The site refused this download. Click Update downloader, then Retry."
+    if "unsupported url" in m:
+        return "That link isn't supported. Paste a link to a song, playlist, set or album."
     return msg.replace("ERROR: ", "").strip()[:300]
 
 
@@ -428,7 +442,6 @@ def download_track(track_id: str, fmt: str) -> None:
             t.update(status="cancelled", progress=0.0, note=None)
         return refresh_job(t["job"])
     folder = Path(t["folder"])
-    folder.mkdir(parents=True, exist_ok=True)
     stem = None
 
     def on_progress(d):
@@ -520,6 +533,7 @@ def download_track(track_id: str, fmt: str) -> None:
         t.update(status="starting", error=None, note=None if not t.get("matched") else t["note"], sources=None,
                  via=None if not t.get("matched") else t.get("via"))
     try:
+        folder.mkdir(parents=True, exist_ok=True)        # in here, so a refused or full disk fails the song, not hangs it
         if t.get("match") and not t.get("matched") and not match_stream_track(t):
             return
         info, stem, warnings = probe(t["url"])
@@ -826,6 +840,17 @@ def start_job(url: str, fmt: str = "mp3") -> str:
     return jid
 
 
+def read_again(jid: str) -> bool:
+    """Retry for a link that couldn't be read at all, so it has no songs to retry."""
+    with lock:
+        job = jobs.get(jid)
+        if not job or job["status"] != "error" or job["tracks"]:
+            return False
+        job.update(status="resolving", error=None, note=None)
+    threading.Thread(target=resolve_job, args=(jid, job["url"], job["format"]), daemon=True).start()
+    return True
+
+
 def ensure_analyzed(path: str) -> None:
     """Queue BPM/key analysis for a downloaded file unless it's already analyzed."""
     try:
@@ -862,7 +887,7 @@ def api_status():
             out.append(job | {"tracks": [tracks[i] | {"meta": track_meta(tracks[i])} for i in job["tracks"]]})
         return jsonify(jobs=out, folder=str(DOWNLOAD_DIR).replace(str(Path.home()), "~", 1),
                        dest=dest_payload(), version=YTDLP_VERSION, ytdlp_source=YTDLP_SOURCE,
-                       app_version=APP_VERSION, app_stage=APP_STAGE, limits=pacing.status())
+                       app_version=APP_VERSION, limits=pacing.status())
 
 
 @bp.post("/api/session")
@@ -883,6 +908,8 @@ def api_session():
 
 @bp.post("/api/retry/<track_id>")
 def api_retry(track_id):
+    if read_again(track_id):
+        return jsonify(ok=True)
     with lock:
         t = tracks.get(track_id)
         if not t or t["status"] not in ("error", "locked", "cancelled"):
@@ -937,7 +964,7 @@ def api_open():
     path = (request.get_json(silent=True) or {}).get("path")
     if not path:                                  # "Open folder": this session's folder, once it exists
         with lock:
-            path = str(session_folder()) if session_folder().is_dir() else str(DOWNLOAD_DIR)
+            path = str(session_folder()) if os.path.isdir(session_folder()) else str(DOWNLOAD_DIR)
     p = Path(path).resolve()  # resolved first, so "../" can't step out of the download folder
     if not p.is_relative_to(DOWNLOAD_DIR.resolve()):
         return jsonify(error="That file isn't in your download folder any more."), 400
@@ -954,7 +981,8 @@ def api_retry_all():
         fmts = {tid: jobs[tracks[tid]["job"]]["format"] for tid in ids}
     for tid in ids:
         pool.submit(download_track, tid, fmts[tid])
-    return jsonify(retried=len(ids))
+    links = [j for j in list(jobs) if read_again(j)]
+    return jsonify(retried=len(ids) + len(links))
 
 @bp.get("/locked")
 def locked_page():
@@ -996,8 +1024,8 @@ def locked_page():
     page = f"""<!DOCTYPE html><html><head><meta charset=utf-8><title>Tracks that didn't download</title>
 <style>body{{font:15px/1.5 -apple-system,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#222}}
 h1{{font-size:22px}}h2{{font-size:16px;margin:0}}section{{border-top:1px solid #ddd;padding:14px 0}}
-.r{{color:#888;margin:2px 0 6px;font-size:13px}}ul{{margin:0;padding-left:18px}}a{{color:#d9480f}}
-.k{{font-size:11px;color:#999}}h3{{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#888;margin:10px 0 2px}}.f{{font-size:13px;margin:0 0 4px}}.o{{margin:0 0 6px;font-size:13px;word-break:break-all}}</style></head><body><h1>Tracks that didn't download ({len(items)})</h1>
+.r{{color:#636363;margin:2px 0 6px;font-size:13px}}ul{{margin:0;padding-left:18px}}a{{color:#0a0a0a}}
+.k{{font-size:11px;color:#636363}}h3{{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#636363;margin:10px 0 2px}}.f{{font-size:13px;margin:0 0 4px}}.o{{margin:0 0 6px;font-size:13px;word-break:break-all}}</style></head><body><h1>Tracks that didn't download ({len(items)})</h1>
 <p class=r>Each track links back to its original page. Locked tracks (DRM-protected or Go+-only) also list where to get them.
 “Exact match” means the same recording (by its ISRC code) or the same release (by its UPC barcode), taken from the label’s data on SoundCloud.</p>
 {body}</body></html>"""

@@ -13,6 +13,8 @@ import re
 import sys
 from pathlib import Path
 
+from appupdate import REPO
+
 ROOT = Path(__file__).resolve().parent
 APP = ROOT / "dist" / "Cloud9Music.app" / "Contents"
 TEXT = re.compile(r"LICEN|COPYING|NOTICE", re.I)
@@ -140,6 +142,8 @@ def main() -> None:
         texts.append((name, t)) if t else missing.append(name)
 
     page = ("<p>Cloud9Music stands on the work of many people who share theirs. Thank you.</p>\n"
+            f'<p>Cloud9Music itself is free software under the GNU AGPL 3.0. <a href="https://github.com/{REPO}" target="_blank" rel="noreferrer">See its source code</a>, '
+            "which also lists where the source of the parts below is.</p>\n"
             '<p><a href="/static/licenses.html" target="_blank">Read the license texts</a></p>\n'
             '<h2 id="help-models">Models and font</h2>\n' + table([m[:3] for m in MODELS])
             + '<h2 id="help-programs">Programs</h2>\n' + table([p[:3] for p in PROGRAMS])

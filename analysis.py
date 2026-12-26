@@ -516,7 +516,7 @@ class Analyzer:
 
     def scan(self, folder: Path, exclude: tuple[str, ...] = ()) -> list[dict]:
         rows = []
-        for p in sorted(folder.rglob("*")):
+        for p in sorted(folder.rglob("*")) if os.path.isdir(folder) else []:   # macOS can keep Downloads from the app
             if p.suffix.lower() not in AUDIO_EXTS or p.name.startswith(".") or any(x in p.parts for x in exclude):
                 continue
             st = p.stat()

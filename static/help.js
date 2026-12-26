@@ -21,7 +21,11 @@ window.C9Help = (() => {
   const title = (s) => $H(s)?.textContent || "Start here";
   const $H = (s) => s.querySelector("h2");
   const go = (s) => { s.scrollIntoView({ block: "start" }); here(s); };
-  const here = (s) => [...nav.children].forEach((b) => b.classList.toggle("on", b.section === s));
+  const here = (s) => [...nav.children].forEach((b) => {
+    const on = b.classList.toggle("on", b.section === s);
+    b.ariaCurrent = on ? "true" : null;
+    if (on) b.scrollIntoView({ block: "nearest" });      // the list of topics is taller than the window
+  });
 
   function search() {
     const words = q.value.trim().toLowerCase();
@@ -66,6 +70,8 @@ window.C9Help = (() => {
     q.focus({ preventScroll: true });
   }
   q.oninput = search;
+  // A Mac search box keeps Esc for itself, even when it's empty: then Esc closes the window, like everywhere else.
+  q.addEventListener("keydown", (e) => { if (e.key === "Escape" && !q.value) { e.preventDefault(); dlg.close(); } });
   body.onscroll = () => {
     const top = body.getBoundingClientRect().top + 40;
     const s = [...body.children].filter((x) => x.tagName === "SECTION" && !x.hidden).findLast((x) => x.getBoundingClientRect().top <= top);
@@ -146,7 +152,9 @@ window.C9Help = (() => {
     else if (now) say(r.error || `You have the newest version, ${r.current}.`);
   }
   const checkUpdates = () => look(true).catch((e) => say(e.message));
-  look().catch(() => {});
+  api("/api/settings").then((s) => s.downloads_blocked
+    ? say("macOS isn't letting Cloud9Music use your Downloads folder. Allow it in System Settings › Privacy & Security › Files & Folders, then open the app again.")
+    : look()).catch(() => {});
   setInterval(() => look().catch(() => {}), 6 * 3600e3);   // the app can stay open for days
 
   // ------------------------------------------------------------ back where you were
