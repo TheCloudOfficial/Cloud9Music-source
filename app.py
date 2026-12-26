@@ -480,7 +480,8 @@ last_sets: dict = {}   # uid -> track, from the latest built set (used by export
 
 # Download tab (downloader.py): jobs, workers, dated folders; shares the paced yt-dlp and the analysis store.
 downloader.init(app, new_ydl_=new_ydl, base_opts_=base_opts, quiet_logger=QuietLogger, load_settings_=load_settings,
-                store=STORE, analyzer=ANALYZER, download_dir=DOWNLOAD_DIR, sets=last_sets, ytdlp_source=YTDLP_SOURCE)
+                store=STORE, analyzer=ANALYZER, download_dir=DOWNLOAD_DIR, sets=last_sets, ytdlp_source=YTDLP_SOURCE,
+                work_dir=DATA_DIR / "downloading")
 
 
 # ---- what's going on right now, for Quit, closing the window and keeping the Mac awake (macapp.py)

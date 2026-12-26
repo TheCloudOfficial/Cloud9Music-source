@@ -6,10 +6,10 @@ a dated folder that gets its genres added once the tracks are analyzed.
 
 The app's shared pieces (paced yt-dlp, settings, the analysis store) are handed over by `init`.
 """
-import glob
 import html
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -37,15 +37,17 @@ MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "3"))
 
 # Set by init() (from app.py)
 new_ydl = base_opts = QuietLogger = load_settings = None
-STORE = ANALYZER = DOWNLOAD_DIR = YTDLP_SOURCE = None
+STORE = ANALYZER = DOWNLOAD_DIR = WORK_DIR = YTDLP_SOURCE = None
 last_sets: dict = {}
 
 
 def init(app, *, new_ydl_, base_opts_, quiet_logger, load_settings_, store, analyzer, download_dir, sets,
-         ytdlp_source) -> None:
-    global new_ydl, base_opts, QuietLogger, load_settings, STORE, ANALYZER, DOWNLOAD_DIR, last_sets, YTDLP_SOURCE
+         ytdlp_source, work_dir) -> None:
+    global new_ydl, base_opts, QuietLogger, load_settings, STORE, ANALYZER, DOWNLOAD_DIR, last_sets, YTDLP_SOURCE, WORK_DIR
     new_ydl, base_opts, QuietLogger, load_settings = new_ydl_, base_opts_, quiet_logger, load_settings_
     STORE, ANALYZER, DOWNLOAD_DIR, last_sets, YTDLP_SOURCE = store, analyzer, download_dir, sets, ytdlp_source
+    WORK_DIR = work_dir
+    shutil.rmtree(WORK_DIR, ignore_errors=True)          # left over if the app quit during a download
     app.register_blueprint(bp)
 
 
@@ -77,12 +79,13 @@ FORMAT_STANDARD = ("bestaudio[format_id!=download][format_id!=141][format_id!=77
                    "/best[format_id!=download]")
 PREMIUM_IDS = {"141", "774"}
 
-def outtmpl(folder: Path) -> dict:
-    return {"outtmpl": str(folder / "%(title)s.%(ext)s"), "windowsfilenames": True}
+def outtmpl(folder: Path, work: Path) -> dict:
+    """A song is put together in `work` and moved to `folder` once it's finished, so nothing finds it half done."""
+    return {"outtmpl": "%(title)s.%(ext)s", "paths": {"home": str(folder), "temp": str(work)}, "windowsfilenames": True}
 
 
-def download_opts(fmt: str, folder: Path, source_ext: str, format_spec: str) -> dict:
-    opts = base_opts() | outtmpl(folder) | {
+def download_opts(fmt: str, folder: Path, work: Path, source_ext: str, format_spec: str) -> dict:
+    opts = base_opts() | outtmpl(folder, work) | {
         "format": format_spec,
         "overwrites": False,
         "writethumbnail": True,
@@ -442,7 +445,7 @@ def download_track(track_id: str, fmt: str) -> None:
             t.update(status="cancelled", progress=0.0, note=None)
         return refresh_job(t["job"])
     folder = Path(t["folder"])
-    stem = None
+    work = WORK_DIR / track_id
 
     def on_progress(d):
         if cancelled():
@@ -456,17 +459,14 @@ def download_track(track_id: str, fmt: str) -> None:
             elif d["status"] == "finished":
                 t["progress"], t["status"] = 100.0, "converting"
 
-    def on_postprocess(d):
-        if d["status"] == "finished" and d.get("postprocessor") in ("MoveFiles", "EmbedThumbnail"):
-            fp = d.get("info_dict", {}).get("filepath")
-            if fp:
-                with lock:
-                    t["file"] = fp
+    def on_saved(path):                                   # finished, and in its folder
+        with lock:
+            t["file"] = path
 
     def probe(url: str):
         """Metadata + best format, without downloading. Unavailable tracks still return metadata."""
         log = QuietLogger()
-        opts = base_opts() | outtmpl(folder) | {"format": FORMAT_BEST, "ignore_no_formats_error": True,
+        opts = base_opts() | outtmpl(folder, work) | {"format": FORMAT_BEST, "ignore_no_formats_error": True,
                                                 "logger": log}
         with new_ydl(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -474,11 +474,11 @@ def download_track(track_id: str, fmt: str) -> None:
         return info, stem, " ".join(log.warnings)
 
     def run(info: dict, format_spec: str) -> None:
-        opts = download_opts(fmt, folder, (info.get("ext") or "").lower(), format_spec)
+        opts = download_opts(fmt, folder, work, (info.get("ext") or "").lower(), format_spec)
         if info.get("_c9_unique_name"):     # another song already has this title: keep both files
-            opts["outtmpl"] = str(folder / "%(title)s [%(id)s].%(ext)s")
+            opts["outtmpl"] = "%(title)s [%(id)s].%(ext)s"
         opts["progress_hooks"] = [on_progress]
-        opts["postprocessor_hooks"] = [on_postprocess]
+        opts["post_hooks"] = [on_saved]
         with new_ydl(opts) as ydl:
             ydl.process_ie_result(info, download=True)
 
@@ -585,10 +585,6 @@ def download_track(track_id: str, fmt: str) -> None:
         if cancelled():
             with lock:
                 t.update(status="cancelled", progress=0.0, speed=None, eta=None, note=None, error=None)
-            if stem:                                      # the half-downloaded file and its cover
-                for f in folder.glob(glob.escape(os.path.basename(stem)) + ".*"):
-                    if f.suffix in (".part", ".ytdl", ".webp", ".jpg", ".png") or ".part-Frag" in f.name:
-                        f.unlink(missing_ok=True)
             if folder != session_folder():                # a playlist's folder with nothing finished in it
                 try:
                     folder.rmdir()
@@ -614,6 +610,8 @@ def download_track(track_id: str, fmt: str) -> None:
             t["status"], t["error"] = "error", friendly_error(faults.report(e))
     finally:
         pacing.context.key = None
+        if t["status"] in FINAL:                          # a waiting song carries on from what it has
+            shutil.rmtree(work, ignore_errors=True)
         refresh_job(t["job"])
         try:
             if t["status"] != "cancelled":

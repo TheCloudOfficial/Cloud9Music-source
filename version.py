@@ -299,5 +299,7 @@ Patch notes (every change bumps the last number; the user guide's "Patch notes" 
         The Download button in the notice about a newer version opens cloud9tool.com
         The privacy policy covers the website too, and the app no longer says Beta
         Security: Stems only plays and saves files from its own Stems folder, even after restoring a changed backup
+1.1.1   A song shows up in its folder only once it's fully downloaded, so the app no longer starts analyzing one that's still
+        coming in, and a cancelled download leaves nothing behind
 """
-APP_VERSION = "1.1"
+APP_VERSION = "1.1.1"
