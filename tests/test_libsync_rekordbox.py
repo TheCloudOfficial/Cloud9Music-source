@@ -1,0 +1,518 @@
+"""libsync.rekordbox_library: reading a private copy of a rekordbox library.
+
+Run: .venv/bin/python -m unittest tests.test_libsync_rekordbox
+"""
+import base64
+import json
+import sqlite3
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import mutagen  # noqa: E402
+from pyrekordbox.anlz import AnlzFile  # noqa: E402
+from pyrekordbox.masterdb.database import BLOB  # noqa: E402
+from pyrekordbox.utils import deobfuscate  # noqa: E402
+from sqlcipher3 import dbapi2 as cipher  # noqa: E402
+
+from libsync import rekordbox_library as reader  # noqa: E402
+from libsync.model import selected_branches  # noqa: E402
+from libsync.rekordbox_library import (classify_music, cue_slot, dropbox_roots, playlist_catalog,  # noqa: E402
+                                       read_library, resolve_music, smart_matches)
+from libsync.safety import SyncError, fingerprint, snapshot  # noqa: E402
+
+BARE_SCHEMA = '''
+    create table djmdContent(ID text, FolderPath text, AnalysisDataPath text);
+    create table djmdPlaylist(ID text, ParentID text, Name text, Attribute int);
+    create table djmdCue(ContentID text);
+    create table djmdSongPlaylist(PlaylistID text, ContentID text);
+'''
+FULL_SCHEMA = '''
+    create table djmdContent(ID text, FolderPath text, OrgFolderPath text, Title text, BPM int, ServiceID int,
+                             FileSize int, rb_local_deleted int);
+    create table djmdPlaylist(ID text, ParentID text, Name text, Attribute int, Seq int, SmartList text,
+                              rb_local_deleted int);
+    create table djmdSongPlaylist(PlaylistID text, ContentID text, TrackNo int, rb_local_deleted int);
+    create table djmdCue(ContentID text, Kind int, InMsec int, OutMsec int, Comment text, ColorTableIndex int);
+'''
+
+
+def database(path, script, **tables):
+    connection = sqlite3.connect(path)
+    with connection:
+        connection.executescript(script)
+        for table, records in tables.items():
+            for record in records:
+                marks = ','.join('?' for _ in record)
+                connection.execute(f'insert into {table} values({marks})', record)
+    connection.close()
+    return path
+
+
+def change(path, script):
+    connection = sqlite3.connect(path)
+    with connection:
+        connection.executescript(script)
+    connection.close()
+
+
+def analysis_file(beats):
+    """ANLZ framing around one PQTZ tag; beats are (milliseconds, beat in bar, bpm x 100)."""
+    payload = struct.pack('>III', 0, 0x80000, len(beats))
+    payload += b''.join(struct.pack('>HHI', beat, bpm, time) for time, beat, bpm in beats)
+    tag = b'PQTZ' + struct.pack('>II', 24, 12 + len(payload)) + payload
+    return b'PMAI' + struct.pack('>IIIIII', 28, 28 + len(tag), 0, 0, 0, 0) + tag
+
+
+def warning_codes(library):
+    return {warning['code'] for warning in library.warnings}
+
+
+class Temp(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = Path(folder.name).resolve()
+
+    def patch(self, *args, **kwargs):
+        patcher = mock.patch.object(*args, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def file(self, relative, data=b'audio'):
+        path = self.tmp / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+
+class Home(Temp):
+    def setUp(self):
+        super().setUp()
+        self.patch(Path, 'home', return_value=self.tmp)
+
+
+class Basics(Temp):
+    def test_a_snapshot_includes_the_committed_wal_without_touching_the_source(self):
+        source = self.tmp / 'source.db'
+        connection = sqlite3.connect(source)
+        self.addCleanup(connection.close)
+        connection.execute('pragma journal_mode=wal')
+        connection.execute('create table t(x)')
+        connection.execute('insert into t values(42)')
+        connection.commit()
+        before = fingerprint(source)
+        snapshot(source, self.tmp / 'copy.db')
+        copy = sqlite3.connect(self.tmp / 'copy.db')
+        self.addCleanup(copy.close)
+        self.assertEqual(copy.execute('select x from t').fetchone(), (42,))
+        self.assertEqual(fingerprint(source), before)
+
+    def test_cue_pad_gap_and_smart_rules(self):
+        self.assertEqual([cue_slot(kind) for kind in (0, 1, 2, 3, 4, 5, 9, 10)], [None, 0, 1, 2, None, 3, 7, 8])
+        rules = ('<NODE LogicalOperator="1">'
+                 '<CONDITION PropertyName="genre" Operator="8" ValueLeft="house"/>'
+                 '<CONDITION PropertyName="counter" Operator="3" ValueLeft="2"/></NODE>')
+        self.assertTrue(smart_matches(rules, {'genre': 'Tech House', 'counter': 3}))
+        self.assertFalse(smart_matches(rules, {'genre': 'Tech House', 'counter': 1}))
+        with self.assertRaises(SyncError):
+            smart_matches('<NODE><CONDITION PropertyName="invented" Operator="1"/></NODE>', {})
+
+    def test_an_inaccessible_path_is_reported_as_unavailable(self):
+        self.patch(Path, 'is_file', side_effect=PermissionError('denied'))
+        self.assertEqual(resolve_music({'FolderPath': '/another/user/song.mp3'}), '/another/user/song.mp3')
+
+    def test_selected_branches_prunes_excluded_subtrees_and_keeps_ancestors(self):
+        choices = [{'id': ident, 'parent': parent} for ident, parent in
+                   (('outer', 'root'), ('parent', 'outer'), ('skip', 'parent'), ('deep', 'skip'), ('keep', 'parent'))]
+        for selected in (None, ['parent']):
+            with self.subTest(selected=selected):
+                included, tracks = selected_branches(choices, selected, ['skip'])
+                self.assertEqual(included, {'outer', 'parent', 'keep'})
+                self.assertEqual(tracks, {'outer', 'parent', 'keep'} if selected is None else {'parent', 'keep'})
+                with self.assertRaisesRegex(SyncError, 'current library'):
+                    selected_branches(choices, selected, ['unknown'])
+                self.assertEqual(selected_branches(choices, ['parent', 'deep'], ['skip']),
+                                 (included, {'parent', 'keep'}))
+
+
+class Reader(Temp):
+    def test_deleted_rows_are_filtered_order_kept_and_the_original_path_used(self):
+        music = self.file('song.mp3')
+        source = database(
+            self.tmp / 'source.db', FULL_SCHEMA,
+            djmdContent=[('1', '/cloud/song.mp3', str(music), 'One', 12800, None, None, 0),
+                         ('2', str(music), None, 'Deleted', 12000, None, None, 1),
+                         ('3', None, None, 'No local path', 12000, None, None, 0)],
+            djmdPlaylist=[('p', 'root', 'Playlist', -128, 1, None, 0),
+                          ('gone', 'root', 'Deleted', 0, 2, None, 1),
+                          ('folders', 'root', 'My Folders', 1, 2, None, 0),
+                          ('synced', 'folders', 'Serato Sync · 2026-11-22 185920 (2)', 1, 1, None, 0),
+                          ('nested', 'synced', 'Nested', 1, 1, None, 0),
+                          ('imported', 'nested', 'Imported Set', -128, 1, None, 0),
+                          ('original', 'folders', 'Original Set', -128, 2, None, 0)],
+            djmdSongPlaylist=[('p', '1', 1, 0), ('p', '3', 2, 0)],
+            djmdCue=[('1', 5, 1234, -1, 'Drop', 42)])
+        before = fingerprint(source)
+        library = read_library(source, self.tmp / 'work', analysis=False)
+        self.assertEqual(list(library.tracks), ['1'])
+        track = library.tracks['1']
+        self.assertEqual((track.path, track.bpm, track.cues[0].slot), (str(music), 128, 3))
+        self.assertEqual(library.playlists[0].tracks, ['1', '3'])
+        self.assertEqual({playlist.id for playlist in library.playlists}, {'p', 'folders', 'original'})
+        self.assertEqual(fingerprint(source), before)
+
+    def test_a_malformed_grid_is_reported_without_aborting_the_library(self):
+        music = self.file('music.wav', b'fixture')
+        self.file('share/ANLZ0000.DAT', analysis_file([(0, 1, 12000), (0, 2, 12000)]))
+        source = database(self.tmp / 'source.db', BARE_SCHEMA,
+                          djmdContent=[('a', str(music), '/ANLZ0000.DAT')])
+        library = read_library(source, self.tmp / 'work')
+        self.assertEqual(list(library.tracks), ['a'])
+        self.assertEqual((library.tracks['a'].grid, library.tracks['a'].grid_state), ('', 'unsupported'))
+        self.assertIn('grid_read', warning_codes(library))
+
+    def quantized_grid(self):
+        music = self.file('music.wav', b'disposable')
+        beats, time = [], .123
+        for index in range(32):
+            bpm = 123.45 if index < 16 else 127.89
+            beats.append((round(time * 1000), (index + 2) % 4 + 1, round(bpm * 100)))
+            time += 60 / bpm
+        analysis = self.file('share/ANLZ0000.DAT', analysis_file(beats))
+        source = database(self.tmp / 'source.db', BARE_SCHEMA,
+                          djmdContent=[('a', str(music), '/ANLZ0000.DAT')])
+        return source, analysis, beats
+
+    def test_a_native_grid_keeps_its_quantized_timing(self):
+        source, analysis, beats = self.quantized_grid()
+        before = analysis.read_bytes()
+        track = read_library(source, self.tmp / 'work', full_inventory=True).tracks['a']
+        self.assertEqual(analysis.read_bytes(), before)
+        self.assertEqual(track.beats, [(time / 1000, beat, bpm / 100) for time, beat, bpm in beats])
+        self.assertTrue(base64.b64decode(track.grid))
+
+    def test_a_grid_over_the_beat_limit_is_left_alone(self):
+        source, _, _ = self.quantized_grid()
+        with mock.patch('libsync.grid.MAX_SOURCE_BEATS', 16):
+            library = read_library(source, self.tmp / 'work', full_inventory=True)
+        track = library.tracks['a']
+        self.assertEqual((track.grid_state, track.grid, track.beats), ('unsupported', '', []))
+        self.assertIn('grid_read', warning_codes(library))
+
+    def test_analysis_paths_stay_under_the_approved_root(self):
+        music = self.file('music.wav')
+        outside = self.file('outside.DAT', b'analysis')
+        (self.tmp / 'share').mkdir()
+        (self.tmp / 'share' / 'alias.DAT').symlink_to(outside)
+        parse = self.patch(AnlzFile, 'parse_file')
+        for index, name in enumerate(('../outside.DAT', '/alias.DAT')):
+            with self.subTest(name=name):
+                source = database(self.tmp / f'source{index}.db', BARE_SCHEMA,
+                                  djmdContent=[('1', str(music), name)])
+                library = read_library(source, self.tmp / f'work{index}')
+                parse.assert_not_called()
+                self.assertFalse(library.tracks['1'].analysis_path)
+                self.assertIn('analysis_path', warning_codes(library))
+
+
+class Selection(Temp):
+    def library(self):
+        analysis = analysis_file([(0, 1, 12000), (500, 2, 12000)])
+        for stem in ('one', 'two', 'other'):
+            self.file(f'{stem}.mp3')
+            self.file(f'share/{stem}.DAT', analysis)
+        rules = '<NODE><CONDITION PropertyName="bpm" Operator="3" ValueLeft="12500"/></NODE>'
+        return database(
+            self.tmp / 'source.db', '''
+                create table djmdContent(ID text, FolderPath text, Title text, BPM int, AnalysisDataPath text);
+                create table djmdPlaylist(ID text, ParentID text, Name text, Attribute int, SmartList text);
+                create table djmdSongPlaylist(PlaylistID text, ContentID text, TrackNo int);
+                create table djmdCue(ContentID text, Kind text, InMsec int);
+            ''',
+            djmdContent=[('1', str(self.tmp / 'one.mp3'), 'One', 12000, '/one.DAT'),
+                         ('2', str(self.tmp / 'two.mp3'), 'Two', 13000, '/two.DAT'),
+                         ('3', str(self.tmp / 'other.mp3'), 'Other', 10000, '/other.DAT')],
+            djmdPlaylist=[('folder', 'root', 'Sets', 1, None), ('static', 'folder', 'Static', -128, None),
+                          ('smart', 'folder', 'Fast', 4, rules),
+                          ('broken', 'root', 'Unselected invalid smart playlist', 4, '<broken')],
+            djmdSongPlaylist=[('static', '1', 1)],
+            djmdCue=[('1', '1', 100), ('2', '2', 200), ('3', 'invalid', 300)])
+
+    def test_media_and_cues_are_limited_to_the_selected_playlists(self):
+        source = self.library()
+        original = reader.classify_music
+        resolved = []
+
+        def classify(row, *args):
+            resolved.append(row['ID'])
+            return original(row, *args)
+
+        self.patch(reader, 'classify_music', side_effect=classify)
+        cases = ((['static'], [], '1', 'static'), (['smart'], [], '2', 'smart'),
+                 (['folder'], ['smart'], '1', 'static'), (None, ['smart', 'broken'], '1', 'static'))
+        before = fingerprint(source)
+        for index, (selected, excluded, expected, playlist) in enumerate(cases):
+            with self.subTest(selected=selected, excluded=excluded):
+                resolved.clear()
+                library = read_library(source, self.tmp / f'work{index}', selected=selected, excluded=excluded)
+                self.assertEqual(resolved, [expected])
+                self.assertEqual(list(library.tracks), [expected])
+                self.assertEqual([p.id for p in library.playlists], ['folder', playlist])
+                self.assertEqual([p.tracks for p in library.playlists], [[], [expected]])
+                track = library.tracks[expected]
+                self.assertEqual(len(track.cues), 1)
+                self.assertTrue(track.grid)
+                self.assertEqual(list(library.analysis_fingerprints), [track.analysis_path])
+                self.assertEqual({row['id'] for row in library.choices}, {'folder', 'static', 'smart', 'broken'})
+                self.assertLessEqual({w['track'] for w in library.warnings if w.get('track')}, {expected})
+        self.assertEqual(fingerprint(source), before)
+        with self.assertRaisesRegex(SyncError, 'current library'):
+            read_library(source, self.tmp / 'invalid-work', analysis=False, selected=['unknown'])
+
+
+class Catalog(Temp):
+    def test_the_catalog_reads_only_the_tree_and_leaves_out_generated_folders(self):
+        schema = ('create table djmdPlaylist(ID text, ParentID text, Name text, Attribute int, Seq int,'
+                  ' rb_local_deleted int)')
+        records = [('folder', 'root', 'Sets', 1, 1, 0), ('smart', 'folder', 'Smart', 4, 1, 0),
+                   ('generated', 'folder', 'Serato Sync · 2026-11-22 185920 (2)', 1, 2, 0),
+                   ('nested', 'generated', 'Nested', 1, 1, 0), ('hidden', 'nested', 'Imported', -128, 1, 0),
+                   ('deleted', 'root', 'Deleted', -128, 2, 1)]
+        for encrypted in (False, True):
+            with self.subTest(encrypted=encrypted):
+                source = self.tmp / f'catalog{int(encrypted)}.db'
+                connection = (cipher if encrypted else sqlite3).connect(str(source))
+                if encrypted:
+                    connection.execute("PRAGMA key='" + deobfuscate(BLOB).replace("'", "''") + "'")
+                with connection:
+                    connection.execute(schema)
+                    connection.executemany('insert into djmdPlaylist values(?,?,?,?,?,?)', records)
+                connection.close()
+                before = fingerprint(source)
+                self.assertEqual(playlist_catalog(source), [
+                    {'id': 'folder', 'parent': 'root', 'name': 'Sets', 'folder': True},
+                    {'id': 'smart', 'parent': 'folder', 'name': 'Smart', 'folder': False}])
+                self.assertEqual(fingerprint(source), before)
+
+
+def cloud_row(**extra):
+    return {'FolderPath': '/contents_123/artist/edit.mp3', 'ServiceID': 2, 'FileSize': 5, **extra}
+
+
+class DropboxPaths(Home):
+    def cloud_file(self, relative, data=b'audio'):
+        return self.file(f'Dropbox/{relative}', data)
+
+    def classify(self, row, roots=None):
+        warnings = []
+        found = classify_music(row, roots, lambda code, message: warnings.append((code, message)))
+        return found, [code for code, _ in warnings], warnings
+
+    def test_a_cloud_relative_path_resolves_at_the_dropbox_root(self):
+        path = self.cloud_file('contents_123/artist/edit.mp3')
+        self.assertEqual(classify_music(cloud_row()), (str(path), 'dropbox'))
+        self.assertEqual(resolve_music(cloud_row()), str(path))
+
+    def test_a_cloud_relative_path_resolves_under_the_rekordbox_folder(self):
+        path = self.cloud_file('rekordbox/contents_123/artist/edit.mp3')
+        self.assertEqual(resolve_music(cloud_row()), str(path))
+        self.assertNotEqual(resolve_music(cloud_row(FileSize=7)), str(path))
+        self.assertNotEqual(resolve_music(cloud_row(ServiceID=0)), str(path))
+
+    def test_a_path_outside_contents_resolves_under_the_rekordbox_folder(self):
+        path = self.cloud_file('rekordbox/music/edit.mp3')
+        self.assertEqual(classify_music(cloud_row(FolderPath='/music/edit.mp3')), (str(path), 'dropbox'))
+
+    def test_the_same_file_at_both_locations_uses_the_rekordbox_copy(self):
+        self.cloud_file('contents_123/artist/edit.mp3')
+        managed = self.cloud_file('rekordbox/contents_123/artist/edit.mp3')
+        found, codes, _ = self.classify(cloud_row())
+        self.assertEqual((found, codes), ((str(managed), 'dropbox'), []))
+
+    def test_of_two_candidates_only_the_one_with_the_right_size_wins(self):
+        right = self.cloud_file('contents_123/artist/edit.mp3')
+        self.cloud_file('rekordbox/contents_123/artist/edit.mp3', b'different audio')
+        self.assertEqual(classify_music(cloud_row()), (str(right), 'dropbox'))
+
+    def test_two_candidates_with_wrong_sizes_stay_unresolved(self):
+        self.cloud_file('contents_123/artist/edit.mp3', b'one')
+        self.cloud_file('rekordbox/contents_123/artist/edit.mp3', b'other!')
+        found, codes, _ = self.classify(cloud_row())
+        self.assertEqual(found, ('/contents_123/artist/edit.mp3', 'missing'))
+        self.assertEqual(codes, ['cloud_unverified'])
+
+    def test_the_same_size_in_two_dropbox_roots_is_not_picked(self):
+        roots = (self.tmp / 'DropboxA', self.tmp / 'DropboxB')
+        for root in roots:
+            self.file(f'{root.name}/contents_123/artist/edit.mp3')
+        found, _, warnings = self.classify(cloud_row(), roots)
+        self.assertEqual(found, ('/contents_123/artist/edit.mp3', 'missing'))
+        self.assertEqual(warnings, [('cloud_unverified',
+                                     'More than one Dropbox file could be this track; no file was selected.')])
+
+    def test_the_configured_account_wins_over_a_stale_mirror(self):
+        active = self.tmp / 'Dropbox'
+        active.mkdir()
+        (self.tmp / 'Library/CloudStorage/Dropbox').mkdir(parents=True)
+        self.file('.dropbox/info.json', json.dumps({'personal': {'path': str(active)}}).encode())
+        self.assertEqual(dropbox_roots(), (active,))
+
+    def test_a_placeholder_is_not_downloaded_and_never_opened(self):
+        path = self.cloud_file('contents_123/artist/edit.mp3')
+        self.patch(reader, 'cloud_only', return_value=True)
+        self.patch(mutagen, 'File', side_effect=AssertionError('opened'))
+        found, codes, _ = self.classify(cloud_row(FileSize=7, Length=200))
+        self.assertEqual((found, codes), ((str(path), 'not_downloaded'), ['cloud_placeholder']))
+
+    def test_an_absolute_placeholder_is_not_downloaded(self):
+        path = self.file('Music/edit.mp3')
+        self.patch(reader, 'cloud_only', return_value=True)
+        self.assertEqual(classify_music({'FolderPath': str(path), 'ServiceID': 0}), (str(path), 'not_downloaded'))
+
+    def test_a_file_whose_cloud_state_cannot_be_read_counts_as_not_downloaded(self):
+        path = self.file('Music/edit.mp3')
+        self.patch(reader, 'cloud_only', side_effect=OSError('vanished'))
+        self.patch(mutagen, 'File', side_effect=AssertionError('opened'))
+        codes = []
+        found = classify_music({'FolderPath': str(path), 'ServiceID': 0},
+                               warn=lambda code, message: codes.append(code))
+        self.assertEqual((found, codes), ((str(path), 'not_downloaded'), ['cloud_placeholder']))
+
+    def test_states_for_local_missing_and_other_services(self):
+        path = self.file('Music/edit.mp3')
+        self.assertEqual(classify_music({'FolderPath': str(path), 'ServiceID': 0}), (str(path), 'local'))
+        self.assertEqual(classify_music({'FolderPath': str(path)}), (str(path), 'local'))
+        self.assertEqual(classify_music({'FolderPath': str(path), 'ServiceID': 2}), (str(path), 'dropbox'))
+        self.assertEqual(classify_music({'FolderPath': '/gone/edit.mp3', 'ServiceID': 0}),
+                         ('/gone/edit.mp3', 'missing'))
+        self.assertEqual(classify_music({'FolderPath': '/gone/edit.mp3', 'ServiceID': 3}),
+                         ('/gone/edit.mp3', 'unsupported_service'))
+        self.assertEqual(classify_music({}), ('', 'missing'))
+
+    def test_a_placeholder_wins_over_an_unverified_real_candidate(self):
+        placeholder = self.cloud_file('rekordbox/contents_123/artist/edit.mp3', b'placeholder!')
+        self.cloud_file('contents_123/artist/edit.mp3', b'wrong')
+        self.patch(reader, 'cloud_only', side_effect=lambda info: info.st_size == len(b'placeholder!'))
+        self.assertEqual(classify_music(cloud_row(FileSize=7)), (str(placeholder), 'not_downloaded'))
+
+
+class Sources(Home):
+    def library(self):
+        local = self.file('Music/local.mp3')
+        self.file('Dropbox/contents_1/a.mp3')
+        return database(
+            self.tmp / 'source.db', FULL_SCHEMA,
+            djmdContent=[('1', str(local), None, 'Local', 12000, 0, 5, 0),
+                         ('2', '/contents_1/a.mp3', None, 'Cloud', 12000, 2, 5, 0),
+                         ('3', '/contents_2/b.mp3', None, 'Gone', 12000, 2, 5, 0),
+                         ('4', str(local), None, 'Deleted', 12000, 0, 5, 1)],
+            djmdPlaylist=[('p', 'root', 'Cloud only', -128, 1, None, 0)],
+            djmdSongPlaylist=[('p', '2', 1, 0)])
+
+    def test_the_unavailable_track_warning_depends_on_the_state(self):
+        source = self.library()
+        self.file('Dropbox/contents_9/p.mp3')
+        change(source, '''
+            insert into djmdContent values('5','/gdrive/x.mp3',null,'Other',12000,3,5,0);
+            insert into djmdContent values('6','/contents_9/p.mp3',null,'Placeholder',12000,2,5,0);
+        ''')
+        self.patch(reader, 'cloud_only', return_value=True)
+        library = read_library(source, self.tmp / 'work', full_inventory=True)
+        by_track = {}
+        for warning in library.warnings:
+            by_track.setdefault(warning.get('track'), []).append((warning['code'], warning['message']))
+        self.assertEqual(by_track['3'], [('missing_file', 'Music file unavailable: /contents_2/b.mp3')])
+        self.assertEqual(by_track['5'], [(
+            'missing_file', 'This track is on another cloud service (for example Google Drive), '
+            'which Cloud9Music cannot read: /gdrive/x.mp3')])
+        codes = [code for code, _ in by_track['6']]
+        self.assertIn('cloud_placeholder', codes)
+        self.assertNotIn('missing_file', codes)
+
+    def test_sources_are_tallied(self):
+        library = read_library(self.library(), self.tmp / 'work', analysis=False, full_inventory=True)
+        self.assertEqual(library.sources, {'local': 1, 'dropbox': 1, 'not_downloaded': 0, 'missing': 1,
+                                           'unsupported_service': 0, 'deleted': 1})
+        self.assertEqual(sorted(t.availability for t in library.tracks.values()), ['dropbox', 'local', 'missing'])
+
+    def test_a_scoped_read_tallies_only_playlist_tracks(self):
+        library = read_library(self.library(), self.tmp / 'work', analysis=False, full_inventory=True, selected=['p'])
+        self.assertEqual((library.sources['dropbox'], library.sources['local'], library.sources['deleted']), (1, 0, 1))
+
+
+class Fields(Temp):
+    def library(self):
+        music = self.file('one.mp3')
+        return database(
+            self.tmp / 'master.db', '''
+                create table djmdContent(ID text, FolderPath text, Title text, BPM int, ColorID text, TrackNo int,
+                                         DiscNo int, StockDate text);
+                create table djmdPlaylist(ID text, ParentID text, Name text, Attribute int, SmartList text);
+                create table djmdSongPlaylist(PlaylistID text, ContentID text, TrackNo int);
+                create table djmdCue(ContentID text, Kind text, InMsec int);
+                create table djmdColor(ID text, Commnt text);
+                create table djmdMyTag(ID text, Name text, ParentID text, Attribute integer);
+                create table djmdSongMyTag(ContentID text, MyTagID text);
+            ''',
+            djmdContent=[('1', str(music), 'One', 12800, '1', 3, 2, '2024-05-06'),
+                         ('2', str(music), 'Two', 12800, '0', 0, 0, 'garbage')],
+            djmdPlaylist=[('list', 'root', 'Set', 0, None)],
+            djmdSongPlaylist=[('list', '1', 9)],
+            djmdColor=[('1', 'Pink'), ('2', 'Purple')],
+            djmdMyTag=[('10', 'Mood', 'root', 1), ('12', 'Warm', '10', 0)],
+            djmdSongMyTag=[('1', '12')])
+
+    def label_warnings(self, library):
+        return warning_codes(library) & {'track_color', 'my_tag'}
+
+    def test_color_numbers_date_and_my_tags_are_read_in_every_mode(self):
+        source = self.library()
+        for index, options in enumerate(({'full_inventory': True}, {'selected': ['list'], 'excluded': []})):
+            with self.subTest(options=options):
+                library = read_library(source, self.tmp / f'work{index}', **options)
+                one = library.tracks['1']
+                self.assertEqual((one.color, one.color_rgb, one.track_number, one.disc_number, one.grouping),
+                                 ('Pink', 'FF007F', '3', '2', ''))
+                self.assertEqual(one.source_added, '2024-05-06')
+                self.assertEqual(one.my_tags, [['Mood', 'Warm']])
+                if options.get('full_inventory'):
+                    two = library.tracks['2']
+                    self.assertEqual((two.color, two.color_rgb, two.track_number, two.disc_number, two.source_added),
+                                     ('', '', '', '', ''))
+
+    def test_a_stock_date_with_a_time_part(self):
+        source = self.library()
+        cases = (('2024-05-06 12:00:00', '2024-05-06'), ('2024-05-06T12:00:00', '2024-05-06'),
+                 ('garbage at length', ''), ('2024-13-45 00:00:00', ''))
+        for index, (stock, expected) in enumerate(cases):
+            with self.subTest(stock=stock):
+                change(source, f"update djmdContent set StockDate='{stock}' where ID='1'")
+                library = read_library(source, self.tmp / f'work{index}', full_inventory=True)
+                self.assertEqual(library.tracks['1'].source_added, expected)
+
+    def test_a_scoped_read_without_color_or_tag_rows_emits_no_label_warnings(self):
+        source = self.library()
+        change(source, "update djmdContent set ColorID='99' where ID='1';"
+                       "insert into djmdSongMyTag values('1','404');")
+        for index, script in enumerate(('select 1;', 'drop table djmdColor; drop table djmdMyTag;')):
+            with self.subTest(script=script):
+                change(source, script)
+                library = read_library(source, self.tmp / f'work{index}', selected=['list'], excluded=[])
+                self.assertEqual(self.label_warnings(library), set())
+                self.assertEqual(library.tracks['1'].color, '')
+
+    def test_full_inventory_warns_about_a_missing_color_and_my_tag(self):
+        source = self.library()
+        change(source, "update djmdContent set ColorID='99' where ID='1';"
+                       "insert into djmdSongMyTag values('1','404');")
+        library = read_library(source, self.tmp / 'work', full_inventory=True)
+        self.assertEqual(self.label_warnings(library), {'track_color', 'my_tag'})
+
+
+if __name__ == '__main__':
+    unittest.main()

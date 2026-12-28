@@ -127,6 +127,22 @@ class CloudFiles(Temp):
         self.assertFalse(safety.cloud_only(SimpleNamespace(st_flags=0)))
         self.assertFalse(safety.cloud_only(self.tmp.stat()))
 
+    def test_a_snapshot_refuses_a_cloud_only_database_before_copying_anything(self):
+        source = self.tmp / 'master.db'
+        for cloud_name in ('master.db', 'master.db-wal'):
+            with self.subTest(cloud=cloud_name):
+                source.write_bytes(b'database')
+                (self.tmp / 'master.db-wal').write_bytes(b'wal')
+                cloud_size = (self.tmp / cloud_name).stat().st_size
+                with mock.patch.object(safety, 'cloud_only', lambda info: info.st_size == cloud_size), \
+                        mock.patch.object(safety.shutil, 'copyfile') as copy:
+                    with self.assertRaises(safety.SyncError) as caught:
+                        safety.snapshot(source, self.tmp / 'copy' / 'master.db')
+                self.assertEqual(str(caught.exception), f'{cloud_name} is in the cloud, not on this Mac. '
+                                 'Make it available offline, then try again.')
+                copy.assert_not_called()
+                self.assertFalse((self.tmp / 'copy').exists())
+
     def test_available_is_true_only_for_a_file_that_can_be_looked_up(self):
         song = self.tmp / 'a.wav'
         song.write_bytes(b'x')

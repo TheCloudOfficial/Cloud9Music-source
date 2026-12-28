@@ -54,6 +54,11 @@ def snapshot(source, destination):
     if not source.is_file():
         raise SyncError(f'Library does not exist: {source}')
     before = fingerprint(source)
+    for suffix, stamp in before.items():
+        original = Path(str(source) + suffix)
+        if stamp and cloud_only(original.stat()):
+            raise SyncError(f'{original.name} is in the cloud, not on this Mac. '
+                            'Make it available offline, then try again.')
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     for suffix, stamp in before.items():
         target = Path(str(destination) + suffix)
