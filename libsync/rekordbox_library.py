@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import re
+import struct
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from functools import lru_cache
@@ -402,6 +403,32 @@ def import_track_labels(track, color_id, colors, assignments, paths):
     track.my_tags = [list(path) for path in list(unique)[:MY_TAG_COUNT_LIMIT]]
 
 
+def read_beats(path):
+    """The (seconds, beat in bar, BPM) entries of the first PQTZ tag in a rekordbox analysis file."""
+    path=Path(path)
+    if path.suffix.upper() not in ('.DAT','.EXT','.2EX'): raise SyncError('Unsupported analysis file type.')
+    data=path.read_bytes()
+    if len(data)<28 or data[:4]!=b'PMAI': raise SyncError('Not a rekordbox analysis file.')
+    at,end=struct.unpack_from('>II',data,4)
+    beats=None
+    while at<end:
+        if at+12>len(data): raise SyncError('The analysis file is cut off.')
+        kind=data[at:at+4]; length=struct.unpack_from('>I',data,at+8)[0]
+        if length<12 or not kind.isascii(): raise SyncError('The analysis file is damaged.')
+        if kind==b'PQTZ':
+            if at+24>len(data): raise SyncError('The beat grid is cut off.')
+            marker,count=struct.unpack_from('>II',data,at+16)
+            if marker!=0x80000: raise SyncError('The beat grid is damaged.')
+            if at+24+count*8>len(data): raise SyncError('The beat grid is cut off.')
+            if beats is None:
+                beats=[(time/1000,beat,tempo/100) for beat,tempo,time
+                       in struct.iter_unpack('>HHI',data[at+24:at+24+count*8])]
+        elif at+length>len(data): raise SyncError('The analysis file is cut off.')
+        at+=length
+    if beats is None: raise SyncError('The analysis file has no beat grid.')
+    return beats
+
+
 def read_library(path, workdir, analysis=True, progress=lambda text: None, check_cancel=lambda: None,
                  selected=None, excluded=(), track_ids=None, mode=None, *, include_all_tracks=None):
     path=Path(path).expanduser().resolve(); workdir=Path(workdir); workdir.mkdir(parents=True,exist_ok=True)
@@ -570,7 +597,6 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
     lib.analysis_fingerprints = {name: stamp for name, stamp in lib.analysis_fingerprints.items()
                                  if name in analysis_paths}
     if analysis:
-        from pyrekordbox.anlz import AnlzFile
         for i,tr in enumerate(lib.tracks.values()):
             check_cancel()
             if i%500==0: progress(f'Reading beat grids: {i:,} / {len(lib.tracks):,}')
@@ -593,15 +619,13 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
             stamp=lib.analysis_fingerprints[tr.analysis_path]
             if stamp!=file_stamp(tr.analysis_path): raise SyncError('Analysis changed during scan')
             try:
-                anlz=AnlzFile.parse_file(tr.analysis_path)
-                tag=anlz.get_tag('PQTZ')
-                grid_present = bool(tag.content.entries)
+                beats=read_beats(tr.analysis_path)
+                grid_present = bool(beats)
                 from .tags import beatgrid
                 from .grid import MAX_SOURCE_BEATS
                 import base64
-                if len(tag.content.entries) > MAX_SOURCE_BEATS:
+                if len(beats) > MAX_SOURCE_BEATS:
                     raise SyncError('Source grid exceeds the 100,000 beat limit.')
-                beats=[(b.time/1000,int(b.beat),b.tempo/100) for b in tag.content.entries]
                 encoded=beatgrid(beats)
                 if encoded: tr.grid=base64.b64encode(encoded).decode()
             except Exception as e:

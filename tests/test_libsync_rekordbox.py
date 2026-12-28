@@ -4,6 +4,8 @@ Run: .venv/bin/python -m unittest tests.test_libsync_rekordbox
 """
 import base64
 import json
+import logging
+import random
 import sqlite3
 import struct
 import sys
@@ -22,7 +24,7 @@ from sqlcipher3 import dbapi2 as cipher  # noqa: E402
 from libsync import rekordbox_library as reader  # noqa: E402
 from libsync.model import selected_branches  # noqa: E402
 from libsync.rekordbox_library import (classify_music, cue_slot, dropbox_roots, playlist_catalog,  # noqa: E402
-                                       read_library, resolve_music, smart_matches)
+                                       read_beats, read_library, resolve_music, smart_matches)
 from libsync.safety import SyncError, fingerprint, snapshot  # noqa: E402
 from libsync.tags import beatgrid  # noqa: E402
 
@@ -219,6 +221,142 @@ class Reader(Temp):
                 parse.assert_not_called()
                 self.assertFalse(library.tracks['1'].analysis_path)
                 self.assertIn('analysis_path', warning_codes(library))
+
+
+def framed(*tags, length=None):
+    body = b''.join(tags)
+    return b'PMAI' + struct.pack('>IIIIII', 28, 28 + len(body) if length is None else length, 0, 0, 0, 0) + body
+
+
+def grid_tag(beats, count=None, length=None, marker=0x80000):
+    entries = b''.join(struct.pack('>HHI', beat, bpm, time) for time, beat, bpm in beats)
+    return (b'PQTZ' + struct.pack('>IIIII', 24, 24 + len(entries) if length is None else length, 0, marker,
+                                  len(beats) if count is None else count) + entries)
+
+
+def waveform_tag(size=400):
+    return b'PWAV' + struct.pack('>IIII', 20, 20 + size, size, 0x10000) + bytes(index % 256 for index in range(size))
+
+
+def unknown_tag(length=16):
+    return b'PZZZ' + struct.pack('>II', 12, length) + b'data'
+
+
+STEADY = [(100 + 500 * index, index % 4 + 1, 12000) for index in range(16)]
+CHANGING = [(0, 3, 12345), (486, 4, 12345), (972, 1, 12789), (1441, 2, 12789), (1910, 3, 9000), (4294967295, 4, 65535)]
+
+
+class Grids(Temp):
+    def setUp(self):
+        super().setUp()
+        self.patch(logging.getLogger('pyrekordbox.anlz.file'), 'disabled', True)
+
+    def expected(self, path):
+        try:
+            entries = AnlzFile.parse_file(path).get_tag('PQTZ').content.entries
+        except Exception:
+            return None
+        return [(entry.time / 1000, int(entry.beat), entry.tempo / 100) for entry in entries]
+
+    def answer(self, path):
+        try:
+            return read_beats(path)
+        except Exception:
+            return None
+
+    def compare(self, data, name='ANLZ0000.DAT'):
+        path = self.file(name, data)
+        expected, answer = self.expected(path), self.answer(path)
+        self.assertEqual(answer, expected)
+        if answer:
+            self.assertEqual([[type(value) for value in beat] for beat in answer],
+                             [[type(value) for value in beat] for beat in expected])
+        return answer
+
+    def test_readable_grids_match_pyrekordbox(self):
+        cases = {'steady': (STEADY, 16), 'changing tempo': (CHANGING, 6), 'one beat': (STEADY[:1], 1),
+                 'zero beats': ([], 0)}
+        for name, (beats, count) in cases.items():
+            for around in ((), (waveform_tag(), unknown_tag())):
+                with self.subTest(name, around=len(around)):
+                    answer = self.compare(framed(*around, grid_tag(beats), *around))
+                    self.assertEqual(len(answer), count)
+        self.assertEqual(self.compare(framed(grid_tag(STEADY), grid_tag(CHANGING)))[0], (.1, 1, 120.))
+        self.assertEqual(len(self.compare(framed(grid_tag(STEADY)) + b'trailing')), 16)
+        self.assertEqual(len(self.compare(framed(grid_tag(STEADY)), 'ANLZ0000.ext')), 16)
+
+    def test_a_file_built_by_pyrekordbox_reads_the_same(self):
+        parsed = AnlzFile.parse(framed(waveform_tag(), grid_tag(STEADY)))
+        parsed.get_tag('PQTZ').set([beat for _, beat, _ in STEADY], [128.5] * 16, [index * .467 for index in range(16)])
+        self.assertEqual(self.compare(parsed.build())[1], (.467, 2, 128.5))
+
+    def test_files_without_a_usable_grid_are_refused_like_pyrekordbox_does(self):
+        cases = {'empty': b'', 'no grid': framed(waveform_tag()), 'no tags': framed(),
+                 'wrong magic': b'XXXX' + framed(grid_tag(STEADY))[4:],
+                 'wrong marker': framed(grid_tag(STEADY, marker=0)),
+                 'too many beats claimed': framed(grid_tag(STEADY, count=17)),
+                 'huge beat count': framed(grid_tag(STEADY, count=0xFFFFFFFF)),
+                 'file length too long': framed(grid_tag(STEADY), length=5000),
+                 'grid length too short': framed(grid_tag(STEADY, length=30)),
+                 'unknown tag too long': framed(grid_tag(STEADY), unknown_tag(0xFFFFFFFF)),
+                 'tag name not ascii': framed(grid_tag(STEADY), b'\xff' * 16),
+                 'second grid damaged': framed(grid_tag(STEADY), grid_tag(STEADY, count=99))}
+        for name, data in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.compare(data))
+        self.assertIsNone(self.compare(framed(grid_tag(STEADY)), 'ANLZ0000.bin'))
+
+    def test_wrong_lengths_pyrekordbox_tolerates_are_tolerated(self):
+        for name, data in {'fewer beats claimed': framed(grid_tag(STEADY, count=5)),
+                           'last grid too long': framed(grid_tag(STEADY, length=0xFFFFFFFF)),
+                           'file length too short': framed(grid_tag(STEADY), waveform_tag(), length=40)}.items():
+            with self.subTest(name):
+                self.assertTrue(self.compare(data))
+
+    def test_a_file_cut_off_anywhere_matches_pyrekordbox(self):
+        data = framed(waveform_tag(20), grid_tag(STEADY[:4]), waveform_tag(20))
+        for end in range(len(data)):
+            with self.subTest(end=end):
+                self.assertIsNone(self.compare(data[:end]))
+
+    def test_random_garbage_is_refused(self):
+        source = random.Random(6)
+        for _ in range(200):
+            garbage = source.randbytes(source.randrange(300))
+            for data in (garbage, framed(garbage), framed(grid_tag(STEADY), garbage + b'\xff')):
+                self.assertIsNone(self.compare(data))
+
+    def test_tag_lengths_that_cannot_advance_are_refused(self):
+        for length in range(12):
+            for tag in (grid_tag(STEADY, length=length), grid_tag([], length=length), unknown_tag(length)):
+                with self.subTest(length=length, tag=tag[:4]), self.assertRaises(SyncError):
+                    read_beats(self.file('ANLZ0000.DAT', framed(tag, grid_tag(STEADY))))
+
+    def test_damaged_and_empty_grids_keep_their_warnings(self):
+        music = self.file('music.wav')
+        whole = framed(grid_tag(STEADY))
+        cases = ((framed(waveform_tag()), {'grid_read'}), (whole[:-3], {'grid_read'}), (b'', {'grid_read'}),
+                 (framed(grid_tag(STEADY, length=0)), {'grid_read'}), (framed(grid_tag([])), set()),
+                 (None, {'missing_grid'}))
+        for index, (data, codes) in enumerate(cases):
+            with self.subTest(index=index):
+                analysis = self.file('share/ANLZ0000.DAT', data or b'')
+                if data is None:
+                    analysis.unlink()
+                source = database(self.tmp / f'source{index}.db', BARE_SCHEMA,
+                                  djmdContent=[('a', str(music), '/ANLZ0000.DAT')])
+                library = read_library(source, self.tmp / f'work{index}')
+                self.assertEqual(warning_codes(library) & {'grid_read', 'missing_grid'}, codes)
+                self.assertEqual((library.tracks['a'].grid, library.tracks['a'].grid_state), ('', ''))
+
+    def test_a_grid_outside_the_approved_root_is_never_opened(self):
+        music = self.file('music.wav')
+        self.file('outside.DAT', framed(grid_tag(STEADY)))
+        (self.tmp / 'share').mkdir()
+        reading = self.patch(reader, 'read_beats')
+        source = database(self.tmp / 'source.db', BARE_SCHEMA, djmdContent=[('1', str(music), '../outside.DAT')])
+        read_library(source, self.tmp / 'work')
+        reading.assert_not_called()
 
 
 class Selection(Temp):
