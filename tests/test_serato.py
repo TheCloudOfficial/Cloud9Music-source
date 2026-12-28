@@ -2,6 +2,8 @@
 
 Run: .venv/bin/python -m unittest tests.test_serato
 """
+import io
+import json
 import struct
 import sys
 import tempfile
@@ -121,6 +123,173 @@ class SendAnalysis(unittest.TestCase):
         fr = self.frames()
         self.assertEqual(fr.get("Serato Markers2"), self.yours)                          # back to just yours
         self.assertNotIn("Serato Tempo Map", fr)
+
+    def test_a_skipped_file_does_not_count_cues_of_yours(self):
+        r = {"bpm": 120.0, "downbeat": 0.5, "sections": [{"start": 0.5, "end": 40, "bpm": 120.0, "beat": 1}],
+             "duration": 40.0, "cues_edited": True, "cues": [{"pad": "A", "start": 0.5, "name": "Start"}]}
+        with mock.patch.object(self.st, "write", side_effect=ValueError("This file is locked")), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            rep = serato.send_analysis([{"path": str(self.f), "result": r}], self.data)
+        self.assertEqual((len(rep["skipped"]), rep["kept_yours"]), (1, 0))
+
+
+class AnalysisKeepsAndSurvives(unittest.TestCase):
+    def setUp(self):
+        import mutagen
+        from mutagen.id3 import GEOB
+        import seratotags as st
+        self.tmp = Path(tempfile.mkdtemp())
+        self.data = self.tmp / "appdata"
+        self.data.mkdir()
+        self.a, self.b = song(self.tmp / "a.wav"), song(self.tmp / "b.wav")
+        self.flip = b"\x00\x01\x00My flip\x00\x01\x00\x00\x00\x00"
+        yours = st.wrap_markers2(st._entry("COLOR", b"\x00\x12\x34\x56") + st._entry("FLIP", self.flip)
+                                 + st._entry("BPMLOCK", b"\x00"))
+        for f in (self.a, self.b):
+            m = mutagen.File(str(f))
+            m.add_tags()
+            m.tags.add(GEOB(encoding=0, mime="application/octet-stream", filename="", desc="Serato Markers2",
+                            data=yours))
+            m.save()
+        self.before = {"Serato Markers2": yours}
+        self.log = io.StringIO()
+        for p in (mock.patch.object(serato, "running", lambda: False), mock.patch.object(sys, "stderr", self.log)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def send(self, *files):
+        r = {"bpm": 120.0, "downbeat": 0.0, "sections": [{"start": 0.0, "end": 1.0, "bpm": 120.0, "beat": 1}],
+             "duration": 1.0, "key": "Am", "cues_edited": True,
+             "cues": [{"pad": "A", "start": 0.5, "name": "Start", "rgb": "#28e214"}]}
+        return serato.send_analysis([{"path": str(f), "result": r, "title": f.stem} for f in files], self.data)
+
+    def frames(self, f):
+        import mutagen
+        return serato._frames_of(mutagen.File(str(f)).tags)
+
+    def test_track_colour_and_flip_survive(self):
+        import seratotags as st
+        for _ in range(2):
+            self.send(self.a)
+            found = st.read_markers2(self.frames(self.a)["Serato Markers2"])
+            entries = dict(found)
+            self.assertEqual(entries["COLOR"], b"\x00\x12\x34\x56")
+            self.assertEqual(entries["FLIP"], self.flip)
+            self.assertEqual(entries["BPMLOCK"], b"\x01")
+            self.assertEqual([n for n, _ in found], ["COLOR", "CUE", "BPMLOCK", "FLIP"])
+
+    def test_a_file_that_cannot_be_tagged_is_skipped(self):
+        import seratotags as st
+        real = st.write
+
+        def write(path, fr):
+            if path == str(self.a):
+                raise ValueError("This file is locked")
+            real(path, fr)
+
+        with mock.patch.object(st, "write", write):
+            rep = self.send(self.a, self.b)
+        self.assertEqual((rep["sent"], len(rep["skipped"])), (1, 1))
+        self.assertEqual(rep["skipped"][0], {"title": "a", "why": "This file is locked"})
+        self.assertEqual(rep["hot_cues"], 1)
+        self.assertIn("This file is locked", self.log.getvalue())
+        manifest = json.loads((Path(rep["backup"]) / "manifest.json").read_text())
+        self.assertEqual(list(manifest["tags"]), [str(self.b)])
+
+    def test_nothing_written_leaves_nothing_to_undo(self):
+        import seratotags as st
+        with mock.patch.object(st, "write", side_effect=ValueError("This file is locked")):
+            rep = self.send(self.a)
+        self.assertEqual(rep["sent"], 0)
+        self.assertFalse(Path(rep["backup"]).exists())
+
+    def test_undo_after_a_partly_failed_write_restores_that_file(self):
+        import analysis
+        with mock.patch.object(analysis, "write_tags", side_effect=ValueError("No room left")):
+            rep = self.send(self.a)
+        self.assertEqual((rep["sent"], len(rep["skipped"])), (0, 1))
+        self.assertNotEqual(self.frames(self.a), self.before)
+        serato.undo(self.data)
+        self.assertEqual(self.frames(self.a), self.before)
+
+    def test_cues_left_by_a_partly_failed_write_are_not_taken_for_yours(self):
+        import analysis
+        with mock.patch.object(analysis, "write_tags", side_effect=ValueError("No room left")):
+            self.send(self.a)
+        self.assertEqual(self.send(self.a)["kept_yours"], 0)
+
+    def test_a_song_listed_twice_keeps_its_undo_when_a_second_write_would_fail(self):
+        import seratotags as st
+        real, calls = st.write, []
+
+        def write(path, fr):
+            calls.append(path)
+            if len(calls) > 1:
+                raise ValueError("This file is locked")
+            real(path, fr)
+
+        with mock.patch.object(st, "write", write):
+            rep = self.send(self.a, self.a)
+        self.assertEqual((rep["sent"], rep["skipped"], rep["hot_cues"], len(calls)), (1, [], 1, 1))
+        serato.undo(self.data)
+        self.assertEqual(self.frames(self.a), self.before)
+
+    def test_undo_after_a_song_listed_twice_gives_the_original_bytes(self):
+        rep = self.send(self.a, self.a)
+        self.assertEqual((rep["sent"], rep["skipped"]), (1, []))
+        serato.undo(self.data)
+        self.assertEqual(self.frames(self.a), self.before)
+
+    def test_undo_restores_the_rest_when_one_file_fails_and_finishes_on_retry(self):
+        rep = self.send(self.a, self.b)
+        bdir, sent_f = Path(rep["backup"]), self.data / "sent-serato.json"
+        self.a.chmod(0)
+        self.addCleanup(self.a.chmod, 0o644)
+        with self.assertRaises(serato.SendError) as caught:
+            serato.undo(self.data)
+        for part in ("restored 1 of 2", "a.wav", "writable", "connect", "Undo again"):
+            self.assertIn(part, str(caught.exception))
+        self.assertEqual(self.frames(self.b), self.before)
+        self.assertEqual(list(json.loads((bdir / "manifest.json").read_text())["tags"]), [str(self.a)])
+        self.assertEqual(list(json.loads(sent_f.read_text())), [str(self.a)])
+
+        self.a.chmod(0o644)
+        serato.undo(self.data)
+        self.assertEqual(self.frames(self.a), self.before)
+        self.assertEqual(json.loads(sent_f.read_text()), {})
+        self.assertFalse(bdir.exists())
+
+    def test_undo_skips_a_deleted_song_and_older_sends_can_still_be_undone(self):
+        self.send(self.b)
+        after_first = self.frames(self.b)
+        rep = self.send(self.a, self.b)
+        self.a.unlink()
+        serato.undo(self.data)
+        self.assertEqual(self.frames(self.b), after_first)
+        self.assertFalse(Path(rep["backup"]).exists())
+        serato.undo(self.data)
+        self.assertEqual(self.frames(self.b), self.before)
+
+    def test_undo_keeps_the_backup_for_a_song_on_a_drive_that_is_not_connected(self):
+        rep = self.send(self.a, self.b)
+        away = self.a.rename(self.tmp / "away.wav")
+        self.b.unlink()
+        with mock.patch.object(serato, "_drive_away", lambda path: path == str(self.a)):
+            with self.assertRaises(serato.SendError) as caught:
+                serato.undo(self.data)
+        self.assertIn("restored 0 of 1", str(caught.exception))
+        manifest = json.loads((Path(rep["backup"]) / "manifest.json").read_text())
+        self.assertEqual(list(manifest["tags"]), [str(self.a)])
+        away.rename(self.a)
+        serato.undo(self.data)
+        self.assertEqual(self.frames(self.a), self.before)
+        self.assertFalse(Path(rep["backup"]).exists())
+
+    def test_a_drive_is_away_only_when_its_volume_folder_is_missing(self):
+        with mock.patch.object(serato.os.path, "isdir", lambda p: p == "/Volumes/Here"):
+            self.assertTrue(serato._drive_away("/Volumes/Gone/Music/a.wav"))
+            self.assertFalse(serato._drive_away("/Volumes/Here/Music/a.wav"))
+            self.assertFalse(serato._drive_away("/Users/dj/Music/a.wav"))
 
 
 if __name__ == "__main__":

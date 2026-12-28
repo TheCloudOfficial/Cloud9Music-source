@@ -77,6 +77,11 @@ def library_for(path: str) -> tuple[Path, str]:
     return MAIN, p.lstrip("/")
 
 
+def _drive_away(path: str) -> bool:
+    parts = path.split("/")
+    return path.startswith("/Volumes/") and len(parts) > 3 and not os.path.isdir("/".join(parts[:3]))
+
+
 def running() -> bool:
     return subprocess.run(["pgrep", "-if", r"Serato DJ|ScratchLIVE|Serato Scratch"],
                           capture_output=True).returncode == 0
@@ -237,7 +242,12 @@ def undo(data_dir: Path) -> dict:
         raise SendError("There's nothing to undo.")
     m = json.loads((bdir / "manifest.json").read_text())
     if m.get("kind") == "analysis":
-        _undo_analysis(m, data_dir)
+        failed, restored = _undo_analysis(m, data_dir)
+        if failed:
+            _atomic(bdir / "manifest.json", json.dumps({**m, "tags": failed}).encode())
+            raise SendError(f"Undo restored {restored} of {restored + len(failed)} files. It couldn't restore: "
+                            f"{', '.join(os.path.basename(p) for p in failed)}. Make them writable or connect "
+                            "their drive, then use Undo again.")
         shutil.rmtree(bdir, ignore_errors=True)
         return {"undone": m["crate"], "kind": "analysis"}
     for orig, saved in m["files"]:
@@ -312,15 +322,73 @@ def _frames_of(tags) -> dict[str, bytes]:
                                                                                     "Serato Markers2")}
 
 
-def send_analysis(items: list[dict], data_dir: Path, hot_cues: bool = True) -> dict:
-    """Write each analyzed track's beat grid (locked), hot cues, loops, BPM and key into its file, for Serato.
-    Your cues and loops in Serato stay: the app's go on free pads only, and never within a bar of yours."""
+def _send_file(path: str, r: dict, hot_cues: bool, ours: dict, saved: dict, report: dict) -> str | None:
+    """One file's part of send_analysis: the reason it was skipped, or None once it is written."""
     import base64
     import mutagen
     import analysis
     import hotcues
     import seratotags as st
     from gridjobs import cues_of
+    f = mutagen.File(path)
+    old = _frames_of(f.tags) if f is not None and f.tags is not None and hasattr(f.tags, "getall") else {}
+    text = {k: ([int(f.tags[k].encoding), list(f.tags[k].text)] if k in f.tags else None)
+            for k in ("TBPM", "TKEY", "TCON")} \
+        if f is not None and f.tags is not None and hasattr(f.tags, "getall") else {}
+    # whose cues are in the file now: ours, as we left them, or yours (anything changed in Serato)
+    mine_now = old.get("Serato Markers2")
+    in_file = st.read_markers2(mine_now) if mine_now else []
+    prev = ours.get(path) or {}
+    theirs = []
+    if mine_now and base64.b64encode(mine_now).decode() != prev.get("m2"):
+        theirs = [(n, d) for n, d in in_file if n in ("CUE", "LOOP")]
+    elif mine_now:                                       # unchanged since our last send: yours from then
+        theirs = [(n, base64.b64decode(d)) for n, d in prev.get("keep", [])]
+    taken = {(n, d[1]) for n, d in theirs}
+    shift = st.shift_for(path)
+    their_at = [struct.unpack(">I", d[2:6])[0] / 1000 - shift for n, d in theirs]
+    bar = 240.0 / float(r["bpm"]) if r.get("bpm") else 0
+    cues, kept = [], 0
+    for c in cues_of(r, hot_cues):
+        kind = "LOOP" if c.get("end") is not None else "CUE"
+        if (kind, hotcues.PADS.index(c["pad"])) in taken or any(abs(c["start"] - y) < bar * 0.99 for y in their_at):
+            kept += 1
+            continue
+        cues.append(c)
+    fr = st.frames(r, path, cues)
+    if fr is None:
+        return "no single-tempo beat grid in this analysis"
+    if in_file:                                          # your colour, cues and Flips go back in with the app's
+        entries = st.read_markers2(fr["Serato Markers2"])
+        colour = [e for e in in_file if e[0] == "COLOR"] or [e for e in entries if e[0] == "COLOR"]
+        rest = [e for e in entries if e[0] != "COLOR"]
+        other = [e for e in in_file if e[0] not in ("COLOR", "CUE", "LOOP", "BPMLOCK")]
+        fr["Serato Markers2"] = st.wrap_markers2(b"".join(st._entry(n, d) for n, d in colour + theirs + rest + other))
+    before = os.stat(path)
+    saved[path] = {"frames": {k: base64.b64encode(v).decode() for k, v in old.items()}, "text": text}
+    try:
+        st.write(path, fr)
+    except Exception:
+        now = os.stat(path)
+        if (now.st_mtime_ns, now.st_size) == (before.st_mtime_ns, before.st_size):
+            del saved[path]                              # untouched: Undo must not try to rewrite it
+        raise
+    ours[path] = {"m2": base64.b64encode(fr["Serato Markers2"]).decode(),
+                  "keep": [[n, base64.b64encode(d).decode()] for n, d in theirs]}
+    try:
+        analysis.write_tags(path, r.get("bpm"), r.get("key"), None)
+    finally:
+        tagged(path, before)
+    report["hot_cues"] += len(cues)
+    report["kept_yours"] += kept
+    return None
+
+
+def send_analysis(items: list[dict], data_dir: Path, hot_cues: bool = True) -> dict:
+    """Write each analyzed track's beat grid (locked), hot cues, loops, BPM and key into its file, for Serato.
+    Your colour, cues, loops and Flips in Serato stay: the app's cues go on free pads only, and never within a bar
+    of yours."""
+    import faults
     if running():
         raise SendError("Serato DJ is open. Quit it first: it rewrites cues in the files when it closes.")
     sent_f = data_dir / "sent-serato.json"
@@ -331,60 +399,27 @@ def send_analysis(items: list[dict], data_dir: Path, hot_cues: bool = True) -> d
     manifest = {"created": time.time(), "kind": "analysis", "crate": f"analysis of {len(items)} tracks",
                 "tags": {}, "sent_before": ours.copy()}
     report = {"sent": 0, "skipped": [], "hot_cues": 0, "kept_yours": 0, "backup": str(bdir)}
+    seen = set()
     try:
         for it in items:
-            path, r = it.get("path"), it.get("result") or {}
+            path = it.get("path")
             label = it.get("title") or Path(path or "?").stem
             if not path or not os.path.isfile(path):
-                report["skipped"].append({"title": label, "why": "the file isn't on this Mac or a connected drive"})
+                why = "the file isn't on this Mac or a connected drive"
+            elif Path(path).suffix.lower() not in (".mp3", ".wav", ".aif", ".aiff"):
+                why = "Serato tags for this file type aren't supported yet"
+            elif path in seen:                                   # a second write would replace what Undo restores
                 continue
-            if Path(path).suffix.lower() not in (".mp3", ".wav", ".aif", ".aiff"):
-                report["skipped"].append({"title": label, "why": "Serato tags for this file type aren't supported yet"})
-                continue
-            f = mutagen.File(path)
-            old = _frames_of(f.tags) if f is not None and f.tags is not None and hasattr(f.tags, "getall") else {}
-            text = {k: ([int(f.tags[k].encoding), list(f.tags[k].text)] if k in f.tags else None)
-                    for k in ("TBPM", "TKEY", "TCON")} \
-                if f is not None and f.tags is not None and hasattr(f.tags, "getall") else {}
-            # whose cues are in the file now: ours, as we left them, or yours (anything changed in Serato)
-            mine_now = old.get("Serato Markers2")
-            prev = ours.get(path) or {}
-            theirs = []
-            if mine_now and base64.b64encode(mine_now).decode() != prev.get("m2"):
-                theirs = [(n, d) for n, d in st.read_markers2(mine_now) if n in ("CUE", "LOOP")]
-            elif mine_now:                                       # unchanged since our last send: yours from then
-                theirs = [(n, base64.b64decode(d)) for n, d in prev.get("keep", [])]
-            taken = {(n, d[1]) for n, d in theirs}
-            shift = st.shift_for(path)
-            their_at = [struct.unpack(">I", d[2:6])[0] / 1000 - shift for n, d in theirs]
-            bar = 240.0 / float(r["bpm"]) if r.get("bpm") else 0
-            cues = []
-            for c in cues_of(r, hot_cues):
-                kind = "LOOP" if c.get("end") is not None else "CUE"
-                if (kind, hotcues.PADS.index(c["pad"])) in taken or any(abs(c["start"] - y) < bar * 0.99 for y in their_at):
-                    report["kept_yours"] += 1
-                    continue
-                cues.append(c)
-            fr = st.frames(r, path, cues)
-            if fr is None:
-                report["skipped"].append({"title": label, "why": "no single-tempo beat grid in this analysis"})
-                continue
-            if theirs:                                           # yours go back in alongside the app's
-                entries = st.read_markers2(fr["Serato Markers2"])
-                keep = b"".join(st._entry(n, d) for n, d in theirs)
-                head = b"".join(st._entry(n, d) for n, d in entries if n == "COLOR")
-                rest = b"".join(st._entry(n, d) for n, d in entries if n != "COLOR")
-                fr["Serato Markers2"] = st.wrap_markers2(head + keep + rest)
-            manifest["tags"][path] = {"frames": {k: base64.b64encode(v).decode() for k, v in old.items()},
-                                      "text": text}
-            before = os.stat(path)
-            st.write(path, fr)
-            analysis.write_tags(path, r.get("bpm"), r.get("key"), None)
-            tagged(path, before)
-            ours[path] = {"m2": base64.b64encode(fr["Serato Markers2"]).decode(),
-                          "keep": [[n, base64.b64encode(d).decode()] for n, d in theirs]}
-            report["sent"] += 1
-            report["hot_cues"] += len(cues)
+            else:
+                seen.add(path)
+                try:
+                    why = _send_file(path, it.get("result") or {}, hot_cues, ours, manifest["tags"], report)
+                except Exception as e:
+                    why = faults.report(e)
+            if why:
+                report["skipped"].append({"title": label, "why": why})
+            else:
+                report["sent"] += 1
     finally:
         if manifest["tags"]:
             (bdir / "manifest.json").write_text(json.dumps(manifest))
@@ -394,26 +429,42 @@ def send_analysis(items: list[dict], data_dir: Path, hot_cues: bool = True) -> d
     return report
 
 
-def _undo_analysis(m: dict, data_dir: Path) -> None:
+def _undo_analysis(m: dict, data_dir: Path) -> tuple[dict[str, dict], int]:
+    """Restore each file's tags: (manifest entries that couldn't be restored, files restored)."""
     import base64
+    import faults
     import mutagen
     from mutagen.id3 import GEOB, TBPM, TCON, TKEY
+    failed, restored = {}, 0
     for path, saved in m["tags"].items():
-        if not os.path.isfile(path):
-            continue
-        before, f = os.stat(path), mutagen.File(path)
-        if f is None or f.tags is None:
-            continue
-        for desc in ("Serato Tempo Map", "Serato BeatGrid", "Serato Markers2"):
-            f.tags.delall(f"GEOB:{desc}")
-        for desc, b64 in saved["frames"].items():
-            f.tags.add(GEOB(encoding=0, mime="application/octet-stream", filename="", desc=desc,
-                            data=base64.b64decode(b64)))
-        for k, cls in (("TBPM", TBPM), ("TKEY", TKEY), ("TCON", TCON)):
-            f.tags.delall(k)
-            if saved["text"].get(k) is not None:
-                enc, text = saved["text"][k]
-                f.tags.add(cls(encoding=enc, text=text))
-        f.save(v2_version=4) if path.lower().endswith(".mp3") else f.save()
-        tagged(path, before)
-    _atomic(data_dir / "sent-serato.json", json.dumps(m.get("sent_before") or {}).encode())
+        try:
+            before, f = os.stat(path), mutagen.File(path)
+            if f.tags is None:
+                f.add_tags()
+            for desc in ("Serato Tempo Map", "Serato BeatGrid", "Serato Markers2"):
+                f.tags.delall(f"GEOB:{desc}")
+            for desc, b64 in saved["frames"].items():
+                f.tags.add(GEOB(encoding=0, mime="application/octet-stream", filename="", desc=desc,
+                                data=base64.b64decode(b64)))
+            for k, cls in (("TBPM", TBPM), ("TKEY", TKEY), ("TCON", TCON)):
+                f.tags.delall(k)
+                if saved["text"].get(k) is not None:
+                    enc, text = saved["text"][k]
+                    f.tags.add(cls(encoding=enc, text=text))
+            f.save(v2_version=4) if path.lower().endswith(".mp3") else f.save()
+            tagged(path, before)
+            restored += 1
+        except Exception as e:
+            if isinstance(e, FileNotFoundError) and not _drive_away(path):
+                continue
+            faults.report(e)
+            failed[path] = saved
+    sent_f, sent_before = data_dir / "sent-serato.json", m.get("sent_before") or {}
+    ours = json.loads(sent_f.read_text()) if sent_f.exists() else {}
+    for path in m["tags"].keys() - failed.keys():
+        if path in sent_before:
+            ours[path] = sent_before[path]
+        else:
+            ours.pop(path, None)
+    _atomic(sent_f, json.dumps(ours).encode())
+    return failed, restored
