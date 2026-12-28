@@ -331,6 +331,14 @@ class Tree(unittest.TestCase):
         self.assertEqual(r["more"], "3 playlists, up to 1,278 songs")
         self.assertEqual(r["unknown"], "4 playlists")
 
+    def test_songs_in_nested_crates_are_counted_once(self):
+        r = run("""await visit(); await end("catalog", { tree: TREE }); await from("serato");
+                   await end("catalog", { tree: [row("s", "root", "Season", { folder: true, songs: 20 }),
+                                                 row("m", "s", "Main", { songs: 9 }), row("a", "s", "After", { songs: 9 }),
+                                                 row("n", "root", "New", { songs: 9 })] }, { source: "serato" });
+                   await press("Pick all"); out.all = words("sy-picked");""")
+        self.assertEqual(r["all"], "4 crates, up to 29 songs")
+
     def test_picking_a_folder_and_part_of_it(self):
         r = run("""await open(); item("Weddings").click(); await press("Check changes"); await end("preview", REPORT());
                    item("Weddings").querySelector(".sy-tri").click(); item("Late").click(); out.ticks = ticks();

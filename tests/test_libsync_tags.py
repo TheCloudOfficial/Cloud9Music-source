@@ -24,8 +24,8 @@ import seratotags  # noqa: E402
 from libsync import tags as module  # noqa: E402
 from libsync.model import Cue, Track  # noqa: E402
 from libsync.safety import SyncError, file_stamp  # noqa: E402
-from libsync.tags import (NAMES, build_tags, cue_entries, decode_markers, read_tags,  # noqa: E402
-                          restore_tags, tempo_map, write_tags)
+from libsync.tags import (NAMES, build_tags, cue_entries, decode_markers, encode_markers,  # noqa: E402
+                          read_tags, restore_tags, tempo_map, write_tags)
 from tests.libsync_helpers import (FOLDER_BARRIERS, SONG_BARRIERS, audio_hash, barrier, make_audio,  # noqa: E402
                                    make_wav, needs_ffmpeg)
 
@@ -164,7 +164,7 @@ class TempoMap(unittest.TestCase):
         self.assertNotIn('Serato Tempo Map', new)
 
     def test_a_kept_or_locked_grid_leaves_the_tempo_map_alone(self):
-        locked = build_tags(variable_track(), {}, lock_variable_grids=True)[0]['Serato Markers2']
+        locked = encode_markers([('BPMLOCK', b'\1')])
         unsupported = track_with_beats(bpm=128, first=0.5, grid_state='unsupported')
         cases = ((track_with_beats(bpm=128, first=0.5), {'Serato Markers2': locked}, {}),
                  (track_with_beats(bpm=128, first=0.5), {}, {'database_locked': True}),

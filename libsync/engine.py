@@ -21,12 +21,12 @@ from .model import (Library, name_losses, summarize_losses, track_display_name, 
                     with_song_counts)
 from .rekordbox_library import playlist_catalog, read_library
 from .safety import (CratesChanged, LibraryChanged, OperationCancelled, OperationLock, SyncError, acquire_media_batch,
-                     atomic_json, cloud_only, destination_lock, digest, discard_copy, durable_mkdir, durable_replace,
-                     file_stamp, fingerprint, fsync_file, has_journals, keepable, locked_media_file, plain_error,
-                     replace_unchanged, require_apps_closed, require_no_journals, same_data, same_file, snapshot,
-                     stat_stamp)
+                     atomic_json, cloud_only, destination_lock, digest, discard_copy, disk_full, durable_mkdir,
+                     durable_replace, file_stamp, fingerprint, fsync_file, has_journals, keepable, locked_media_file,
+                     plain_error, replace_unchanged, require_apps_closed, require_no_journals, same_data, same_file,
+                     snapshot, stat_stamp)
 from .serato_export import asset_display_name, crate_catalog, make_export, read_crates
-from .serato_library import (check_integrity, complete_ownership, finalize_grid_assets, stage_library, unchanged_crates,
+from .serato_library import (check_integrity, complete_ownership, finalize_sizes, stage_library, unchanged_crates,
                              validate, validate_ownership)
 from .sources import FileSource, ListSource
 from .tags import (SUPPORTED, SongChanged, build_tags, cue_entries, read_tags, restore_tags, song_copy,
@@ -37,6 +37,7 @@ REVIEW_SECONDS = 3600
 KEPT_BACKUPS = 10
 TAG_CACHE_LIMIT = 512
 TAG_CACHE_VERSION = 1
+APPS_CHECK_SECONDS = 1
 UNFINISHED = ('applying', 'recovery_required')
 CHECK_AGAIN = 'Check the changes again.'
 BUSY = 'Another sync is running. Wait for it to finish, then try again.'
@@ -101,6 +102,8 @@ def readable_serato_library():
     try:
         yield
     except sqlite3.Error as error:
+        if disk_full(error):
+            raise
         raise SyncError(f"Cloud9Music couldn't read your Serato library ({error}). "
                         'Open Serato DJ, quit it, then try again.') from error
 
@@ -257,6 +260,7 @@ class Engine:
         lock.touch(mode=0o600)
         self.app_version = app_version
         self.process_check = process_check
+        self._apps_checked = float('-inf')
         self.song_written = song_written
         self.lock = OperationLock(lock)
         self.stop_requested = threading.Event()
@@ -265,6 +269,16 @@ class Engine:
 
     def request_stop(self) -> None:
         self.stop_requested.set()
+
+    def _check_apps(self):
+        started = time.monotonic()
+        self.process_check()
+        self._apps_checked = started
+
+    def _check_apps_between_songs(self):
+        """Listing every running app takes far longer than writing a song, so one check serves about a second."""
+        if time.monotonic() - self._apps_checked >= APPS_CHECK_SECONDS:
+            self._check_apps()
 
     def _tell_written(self, path, before):
         try:
@@ -319,7 +333,7 @@ class Engine:
         """
         if all_tracks is None:
             all_tracks = selected is None
-        validate_selection('library', selected, (), None, bool(all_tracks))
+        validate_selection(selected, all_tracks)
         ident = str(uuid.uuid4())
         job = self._job(ident)
         with self._exclusive():
@@ -349,7 +363,7 @@ class Engine:
         target_fingerprint = self._snapshot_destination(serato, job)
         if source:
             all_tracks = False
-            library = source.library(selected, ())
+            library = source.library(selected)
         else:
             with TemporaryDirectory(prefix='read-', dir=job) as temp:
                 library = read_library(origin, temp, progress=self._progress, check_cancel=self._check_cancel,
@@ -399,7 +413,8 @@ class Engine:
             'source_fingerprint': library.source_fingerprint, 'target_fingerprint': target_fingerprint,
             'analysis_fingerprints': library.analysis_fingerprints, 'media': review.media,
             'database_changed': database_changed,
-            'ownership_key': ownership_key, 'state_before': state_before, 'state_after': state_after,
+            'sent': isinstance(source, ListSource), 'ownership_key': ownership_key,
+            'state_before': state_before, 'state_after': state_after,
             'manifest_stamp': file_stamp(self._ownership_file), 'created': report['created'],
             'staged_hash': digest(job / 'staged.sqlite'), 'backup_hash': digest(job / 'before.sqlite'),
             'tags_hash': digest(job / 'tags.json')})
@@ -444,7 +459,7 @@ class Engine:
         return {**archived, 'identity': state['identity']} if state.get('identity') else archived
 
     def _review_audio(self, review, track, asset, database_locked):
-        """Plan one song's tag update. True keeps the BPM Serato DJ already has."""
+        """Plan one song's tag update and return its locked grid's BPM: 0 if unknown, None without a locked grid."""
         if len(review.media) % 100 == 0:
             self._progress(f'Checking songs: {len(review.media):,} / {len(review.library.tracks):,}')
         path = track.path
@@ -456,7 +471,7 @@ class Engine:
             if review.write_tags and (track.cues or track.beats or track.grid):
                 review.warnings.append({'code': 'unsupported_tags', 'track': track.id,
                                         'message': f"Cloud9Music can't write cues to this kind of file: {path}"})
-            return False
+            return None
         plan, losses = {}, []
         try:
             old = review.read(path, stamp)
@@ -470,7 +485,7 @@ class Engine:
                                         f'{type(error).__name__}: {str(error)[:180]}'})
         if file_stamp(path) != stamp:
             raise SyncError(f'This song changed during the check: {path}. {CHECK_AGAIN}')
-        return plan.get('preserve_bpm', True)
+        return plan.get('kept_bpm', 0)
 
     def _warn_unwritable(self, review, track):
         problem = write_problem(track.path)
@@ -510,7 +525,8 @@ class Engine:
             'destination_folder': changes['destination_folder'],
             'summary': {**{key: value for key, value in changes.items() if type(value) is int}, **review.counts,
                         'source_tracks': len(library.tracks), 'available_tracks': len(review.media),
-                        'playlists': len(library.playlists), 'folders': sum(p.folder for p in library.playlists),
+                        'playlists': sum(not p.folder for p in library.playlists),
+                        'folders': sum(p.folder for p in library.playlists),
                         'tag_files': len(review.updates), 'warnings': len(warnings),
                         'not_transferred': len(not_transferred), 'sources': dict(library.sources)},
             'warnings': warnings, 'warning_counts': dict(Counter(w['code'] for w in warnings)),
@@ -585,7 +601,8 @@ class Engine:
                         return self.status
                     self.status = {'status': 'applying', 'id': ident, 'message': 'Saving what Undo needs…'}
                     journal = {'id': ident, 'status': 'applying', 'settings': internal['settings'],
-                               'source': report['source'], 'playlists': summary['playlists'],
+                               'source': report['source'], 'sent': internal.get('sent', False),
+                               'playlists': summary['playlists'],
                                'skipped_tag_files': skipped, 'database_started': False, 'database_installed': False}
                     try:
                         atomic_json(job / 'journal.json', journal)
@@ -650,11 +667,11 @@ class Engine:
                     shutil.copyfile(staged, prepared)
                     if digest(prepared) != install_hash:
                         raise SyncError(STAGED_CHANGED)
-                    finalize_grid_assets(prepared, set(), sizes, internal['database_changed'])
+                    finalize_sizes(prepared, sizes, internal['database_changed'])
                     staged, install_hash = prepared, digest(prepared)
-                    self.process_check()
                     self._check_cancel()
                     require_same_songs(written)
+                self.process_check()
                 journal.update(database_started=True, install_hash=install_hash)
                 atomic_json(job / 'journal.json', journal)
                 try:
@@ -682,10 +699,12 @@ class Engine:
 
     def _write_all_tags(self, job, updates):
         written = []
+        if updates:
+            self._check_apps()
         for index, entry in enumerate(updates):
             path = entry['path']
             self._check_cancel()
-            self.process_check()
+            self._check_apps_between_songs()
             self._progress(f'Writing cues and beat grids: {index + 1:,} / {len(updates):,}')
             with locked_media_file(path):
                 stamp, new = unchanged_stamp(path, entry['stamp'], unpack_tags(entry['old'])), unpack_tags(entry['new'])
@@ -695,7 +714,7 @@ class Engine:
                 atomic_json(record_path, record)
 
                 def before_replace():
-                    self.process_check()
+                    self._check_apps_between_songs()
                     self._save_copy_stamp(job, record, record_path)
 
                 try:
@@ -841,6 +860,8 @@ class Engine:
         # Everything has been checked before the first file changes.
         refuse_unless_kept()
         put_back = []
+        if ready:
+            self._check_apps()
         for path, record, old, new in reversed(ready):
             check_cancel()
             stamp = attempt('song', record['path'], self._restore_song, job, journal, path, record, old, new,
@@ -1061,11 +1082,11 @@ class Engine:
     def _restore_song(self, job, journal, path, record, old, new, check_cancel, kept):
         """Put one song's tags back and return its new stamp. kept is what this Undo leaves so far."""
         song = Path(record['path'])
-        self.process_check()
+        self._check_apps_between_songs()
 
         def before_replace():
             check_cancel()
-            self.process_check()
+            self._check_apps_between_songs()
             self._save_copy_stamp(job, record, path)
 
         with locked_media_file(song):
@@ -1130,7 +1151,7 @@ class Engine:
 
     def preview_xml(self, settings: Settings, selected: list[str] | None, *, source: FileSource | None = None) -> dict:
         """Prepare a rekordbox XML file. source=None reads the Serato library."""
-        validate_selection('library', selected, (), None)
+        validate_selection(selected)
         ident = str(uuid.uuid4())
         job = self._job(ident)
         with self._exclusive():
@@ -1155,7 +1176,8 @@ class Engine:
                     'settings': asdict(settings), 'destination_folder': title, 'choices': choices,
                     'selected': selected, 'summary': {
                         'available_tracks': len(media), 'source_tracks': len(media) + skipped,
-                        'playlists': len(playlists), 'folders': sum(p['folder'] for p in playlists), 'tag_files': 0,
+                        'playlists': sum(not p['folder'] or p['tracks'] > 0 for p in playlists),
+                        'folders': sum(p['folder'] for p in playlists), 'tag_files': 0,
                         'warnings': len(warnings), 'not_transferred': len(not_transferred)},
                     'warnings': warnings, 'warning_counts': dict(Counter(w['code'] for w in warnings)),
                     'not_transferred': not_transferred, 'playlists': playlists, 'tag_paths': []}
@@ -1177,7 +1199,7 @@ class Engine:
     def _build_xml(self, job, plan, losses, names):
         origin = Path(plan['source_path'])
         if plan['from_file']:
-            library = FileSource(origin).library(plan['selected'], ())
+            library = FileSource(origin).library(plan['selected'])
             export = make_library_export(library, plan['folder_date'], self._check_cancel,
                                          app_version=self.app_version)
             losses.extend(library.losses)
@@ -1252,12 +1274,12 @@ class Engine:
 
     def export_m3u(self, settings: Settings, selected: list[str] | None, folder: Path, *, source) -> dict:
         """Write the chosen playlists as M3U8 files. Nothing in any library changes."""
-        validate_selection('library', selected, (), None)
+        validate_selection(selected)
         with self._exclusive():
             self.status = {'status': 'exporting', 'message': 'Reading your playlists…'}
             try:
                 if isinstance(source, (FileSource, ListSource)):
-                    library = source.library(selected, ())
+                    library = source.library(selected)
                 else:
                     with self._private_folder('m3u-') as temp:
                         if source == 'serato':
@@ -1271,7 +1293,8 @@ class Engine:
                                                    progress=self._progress, check_cancel=self._check_cancel,
                                                    selected=selected, include_all_tracks=False)
                 self._check_cancel()
-                result = write_playlists(library, folder)
+                result = {**write_playlists(library, folder), 'warnings': [
+                    warning for warning in library.warnings if warning['code'] == 'smart_unsupported']}
                 self.status = {'status': 'complete', 'message': 'Your playlist files are ready.', **result}
                 return result
             except OperationCancelled:
@@ -1316,22 +1339,24 @@ class Engine:
                 continue
 
     def _prune(self, current):
-        """Keep the newest syncs that can be undone. Ones already undone only fill the places left over."""
+        """Keep the newest syncs that can be undone, and as many sends. Undone ones only fill the places left over."""
         self._drop_expired_reviews(current)
         finished = []
         for job in (self.state_dir / 'jobs').iterdir():
-            if job == current:
-                continue
             # That sync is complete, so a failed clean-up must not make it look failed.
             try:
                 journal = load_json(job / 'journal.json')
                 if journal and journal['status'] in ('complete', 'partly_restored', 'restored'):
                     # A sync that was cut off has no completion time.
-                    finished.append((journal['status'] != 'restored', journal.get('completed_at')
-                                     or (job / 'journal.json').stat().st_mtime, job))
+                    finished.append((job == current, journal['status'] != 'restored', journal.get('completed_at')
+                                     or (job / 'journal.json').stat().st_mtime, bool(journal.get('sent')), job))
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
-        for *_, job in sorted(finished, reverse=True)[KEPT_BACKUPS - 1:]:
+        kept = Counter()
+        for *_, sent, job in sorted(finished, reverse=True):
+            kept[sent] += 1
+            if kept[sent] <= KEPT_BACKUPS:
+                continue
             try:
                 (job / 'journal.json').unlink(missing_ok=True)
             except OSError:
@@ -1345,8 +1370,10 @@ class Engine:
         try:
             self.stop_requested.clear()
             yield
-        except PermissionError as error:
+        except Exception as error:
             plain = plain_error(error, self.state_dir)
+            if plain is error:
+                raise
             if self.status['message'] == str(error):
                 self.status = {**self.status, 'message': str(plain)}
             raise plain from error

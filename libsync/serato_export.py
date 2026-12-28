@@ -8,7 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .model import (REKORDBOX_COLORS, Library, Playlist, Track, grid_problem, nearest_rekordbox_color,
-                    selected_branches, selected_tracks, serato_color_rgb, serato_date, with_song_counts)
+                    selected_branches, serato_color_rgb, serato_date, with_song_counts)
 from .safety import SyncError, cloud_only, file_stamp
 from .serato_library import check_integrity, track_path, validate
 from .tags import SUPPORTED, decode_markers, read_tags
@@ -152,59 +152,21 @@ def crate_catalog(snapshot_path, managed_ids, check_cancel):
         conn.close()
 
 
-def track_rows(conn, space):
-    return list(conn.execute('''select a.* from asset a
-        where a.type='audio' and exists (select 1 from space_asset sa where sa.asset_id=a.id and sa.space_id=?)
-        order by a.id''', (space,)))
-
-
-def track_choices(assets):
-    return [{'id': str(a['id']), 'name': a['name'] or a['file_name'] or 'Untitled',
-             'artist': a['artist'] or '', 'parent': 'root', 'folder': False} for a in assets]
-
-
-def track_catalog(snapshot_path):
-    conn = sqlite3.connect(snapshot_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute('pragma query_only=ON')
-        space, _ = validate(conn)
-        return track_choices(track_rows(conn, space))
-    finally:
-        conn.close()
-
-
 def make_export(snapshot_path, sync_date, managed_ids, check_cancel, selected=None, library_path=None,
-                read_cached_tags=None, excluded=(), track_ids=None, mode=None, include_all_tracks=False, losses=None,
-                names=None, *, app_version=''):
+                read_cached_tags=None, losses=None, names=None, *, app_version=''):
     conn = sqlite3.connect(snapshot_path)
     conn.row_factory = sqlite3.Row
     try:
-        track_mode = track_ids is not None and mode != 'library'
-        selected_assets = []
-        all_assets = []
         space, root, children, choices = crate_tree(conn, managed_ids, check_cancel)
-        if track_mode or track_ids or include_all_tracks:
-            all_assets = track_rows(conn, space)
-        if track_mode or track_ids:
-            track_options = track_choices(all_assets)
-            requested = selected_tracks(track_options, track_ids)
-            by_id = {str(a['id']): a for a in all_assets}
-            selected_assets = [by_id[tid] for tid in requested]
-        if track_mode:
-            choices = track_options
         check_integrity(conn)
-        included, tracks_included = (None, None)
-        if not track_mode and (selected is not None or excluded):
-            included, tracks_included = selected_branches(choices, selected, excluded,
-                                                          allow_empty=bool(track_ids) or include_all_tracks)
+        included, tracks_included = selected_branches(choices, selected) if selected is not None else (None, None)
         assets = defaultdict(list)
-        for row in ([] if track_mode else conn.execute('''
+        for row in conn.execute('''
             select ca.container_id, a.* from container_asset ca
             join space_asset sa on sa.id=ca.space_asset_id
             join asset a on a.id=sa.asset_id
             where sa.space_id=? order by ca.container_id,ca.list_order,ca.id
-        ''', (space,))):
+        ''', (space,)):
             if tracks_included is None or str(row['container_id']) in tracks_included:
                 assets[row['container_id']].append(row)
     finally:
@@ -316,9 +278,7 @@ def make_export(snapshot_path, sync_date, managed_ids, check_cancel, selected=No
         return candidate
 
     def walk(parent, parent_id, ancestry):
-        used = set()
-        if parent is destination:
-            used = {'all tracks', 'tracks'} if selected_assets else {'all tracks'}
+        used = {'all tracks'} if parent is destination else set()
         for crate in children[parent_id]:
             check_cancel()
             cid = crate['id']
@@ -345,20 +305,8 @@ def make_export(snapshot_path, sync_date, managed_ids, check_cancel, selected=No
             crates.append({'id': str(cid), 'parent': str(parent_id), 'name': name, 'folder': has_children,
                            'tracks': len(members), 'transferred': len(tracks), 'skipped': members.count(None),
                            **({'own_playlist_name': item[0].get('Name')} if has_children and members else {})})
-    if not track_mode:
-        walk(destination, root, {root})
-    if selected_assets:
-        members = [include_track(asset) for asset in selected_assets]
-        transferred = [tid for tid in members if tid is not None]
-        playlist = ET.SubElement(destination, 'NODE', Type='1', Name='Tracks', Entries=str(len(transferred)),
-                                 KeyType='0')
-        for tid in transferred:
-            ET.SubElement(playlist, 'TRACK', Key=tid)
-        crates.append({'id': '__tracks__', 'parent': 'root', 'name': 'Tracks', 'folder': False,
-                       'tracks': len(members), 'transferred': len(transferred), 'skipped': members.count(None)})
-    if include_all_tracks and not track_mode:
-        for asset in all_assets:
-            include_track(asset)
+
+    walk(destination, root, {root})
     transferred = list(dict.fromkeys(tid for tid in track_ids.values() if tid is not None))
     playlist = ET.SubElement(destination, 'NODE', Type='1', Name='All Tracks', Entries=str(len(transferred)),
                              KeyType='0')

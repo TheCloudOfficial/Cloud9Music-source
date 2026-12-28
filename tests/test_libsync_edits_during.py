@@ -62,6 +62,7 @@ class EditCase(recovery.RecoveryCase):
                 once()
 
         self.addCleanup(lambda: self.assertEqual(calls, [1]))
+        self.patch('libsync.engine.APPS_CHECK_SECONDS', 0)
         return self.engine(process_check), mock.patch.object(safety, 'swap_files', replace)
 
     def assertEditKept(self):

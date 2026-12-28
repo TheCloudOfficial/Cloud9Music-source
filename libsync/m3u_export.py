@@ -7,7 +7,7 @@ from pathlib import Path
 from unicodedata import category, normalize
 
 from .model import Library
-from .safety import SyncError, available
+from .safety import SyncError, available, disk_full, plain_error
 
 UNSAFE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f\ud800-\udfff]')
 LINE_BREAKS = re.compile(r'[\x00-\x1f\x7f\x85\u2028\u2029]+')
@@ -103,6 +103,8 @@ def write_playlists(library: Library, folder: Path) -> dict:
         folder.mkdir(parents=True, exist_ok=True)
         walk(None, folder)
     except OSError as error:
+        if disk_full(error):
+            raise plain_error(error, folder) from error
         raise SyncError(f"Cloud9Music couldn't save the playlist files in {folder} ({error.strerror or error}). "
                         'Choose another folder, then try again.') from error
     return report

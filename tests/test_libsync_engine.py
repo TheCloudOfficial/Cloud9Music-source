@@ -3,6 +3,7 @@
 Run: .venv/bin/python -m unittest tests.test_libsync_engine
 """
 import base64
+import errno
 import json
 import os
 import sqlite3
@@ -27,7 +28,8 @@ from libsync.safety import (CratesChanged, SyncError, atomic_json, destination_l
 from libsync.serato_export import append_markers  # noqa: E402
 from libsync.serato_library import ownership_identity  # noqa: E402
 from libsync.sources import FileSource, ListSource  # noqa: E402
-from libsync.tags import beatgrid, build_tags, cue_entries, encode_markers, read_tags, write_tags  # noqa: E402
+from libsync.tags import (beatgrid, build_tags, cue_entries, encode_markers, read_tags, tempo_map,  # noqa: E402
+                          write_tags)
 from libsync.xml_export import make_library_export  # noqa: E402
 from tests.libsync_helpers import FOLDER_BARRIERS, SONG_BARRIERS, SyncCase, barrier, make_wav, pcm  # noqa: E402
 
@@ -78,6 +80,7 @@ class Review(SyncCase):
         engine = self.engine()
         report = engine.preview(self.settings, ['f'])
         self.assertEqual([p['id'] for p in report['playlists']], ['f', 'q'])
+        self.assertEqual((report['summary']['playlists'], report['summary']['folders']), (1, 1))
         self.assertEqual({p['id'] for p in report['choices']}, {'p', 'f', 'q'})
         self.assertEqual(report['summary']['source_tracks'], 1)
         engine.apply(report['id'], tags=True)
@@ -624,6 +627,117 @@ class Apply(SyncCase):
         self.assertEqual(self.serato("select file_size,is_beatgrid_locked from asset where file_name='one.wav'"),
                          [(self.songs[0].stat().st_size, 0)])
 
+    def test_a_full_disk_during_a_review_or_an_export_is_named(self):
+        full = OSError(errno.ENOSPC, 'No space left on device', '/private/x/before.sqlite')
+        no_room = sqlite3.OperationalError('database or disk is full')
+        no_room.sqlite_errorcode = sqlite3.SQLITE_FULL
+        engine, source = self.engine(), ListSource('Set', [{'path': str(self.songs[0])}])
+        ready = engine.preview_xml(self.settings, None, source=self.playlist_file())['id']
+        out = self.tmp / 'lists'
+        steps = (('snapshot', lambda: engine.preview(self.settings, None)),
+                 ('stage_library', lambda: engine.preview(self.settings, None)),
+                 ('validate', lambda: engine.preview(self.settings, None)),
+                 ('snapshot', lambda: engine.preview_xml(self.settings, None)),
+                 ('atomic_json', lambda: engine.export_xml(ready)),
+                 ('read_library', lambda: engine.export_m3u(self.settings, None, out, source='rekordbox')),
+                 ('snapshot', lambda: engine.catalog(self.settings, 'serato')))
+        for error in (full, no_room):
+            for name, step in steps:
+                with self.subTest(step=name, error=type(error).__name__), \
+                        unittest.mock.patch.object(module, name, side_effect=error):
+                    with self.assertRaisesRegex(SyncError, "^This Mac's disk is full. Free some space on it, then try"):
+                        step()
+        with unittest.mock.patch('libsync.m3u_export.new_file', side_effect=full):
+            with self.assertRaisesRegex(SyncError, "^This Mac's disk is full. Free some space on it, then try"):
+                engine.export_m3u(self.settings, None, out, source=source)
+            self.assertRegex(engine.status['message'], "^This Mac's disk is full")
+
+    def playlist_file(self):
+        path = self.tmp / 'set.m3u8'
+        path.write_text(f'#EXTM3U\n{self.songs[0]}\n')
+        return FileSource(path)
+
+    def make_smart(self, prop):
+        columns = {row[1] for row in self.rekordbox_rows('pragma table_info(djmdPlaylist)')}
+        if 'SmartList' not in columns:
+            self.rekordbox('alter table djmdPlaylist add column SmartList text')
+            self.rekordbox("insert into djmdPlaylist(ID,ParentID,Name,Attribute,Seq) values('s','root','Peak',4,2)")
+        self.rekordbox("update djmdPlaylist set SmartList=? where ID='s'",
+                       f'<NODE LogicalOperator="1"><CONDITION PropertyName="{prop}" Operator="1" '
+                       'ValueLeft="one"/></NODE>')
+
+    def rekordbox_rows(self, sql):
+        with closing(sqlite3.connect(self.master)) as db:
+            return db.execute(sql).fetchall()
+
+    def test_an_intelligent_playlist_that_is_not_supported_is_skipped_by_name(self):
+        self.make_smart('mixName')
+        report = self.sync(self.engine())
+        self.assertEqual(self.crate_names(), [TODAY, 'All Tracks', 'Set'])
+        self.assertEqual([p['name'] for p in report['playlists'] if p['id'] == 's'], [])
+        warning, = (w for w in report['warnings'] if w['code'] == 'smart_unsupported')
+        self.assertIn('“Peak”', warning['message'])
+
+    def test_an_intelligent_playlist_no_longer_supported_keeps_its_crate(self):
+        self.make_smart('name')
+        engine = self.engine()
+        self.sync(engine)
+        self.assertEqual(self.crate('Peak'), [str(self.songs[0])])
+        self.make_smart('mixName')
+        for selected in (None, ['p', 's']):
+            with self.subTest(selected=selected):
+                report = self.sync(engine, selected) if selected is None else engine.preview(self.settings, selected)
+                self.assertEqual(self.crate('Peak'), [str(self.songs[0])])
+                self.assertEqual(report['warning_counts'].get('smart_unsupported'), 1)
+                self.assertNotIn('removed_playlist', report['warning_counts'])
+        self.make_smart('name')
+        self.sync(engine)
+        self.assertEqual(self.crate_names().count('Peak'), 1)
+
+    def test_only_unsupported_intelligent_playlists_is_an_error_that_names_one(self):
+        self.make_smart('mixName')
+        engine = self.engine()
+        for step in (lambda: engine.preview(self.settings, ['s']),
+                     lambda: engine.export_m3u(self.settings, ['s'], self.tmp / 'lists', source='rekordbox')):
+            with self.assertRaisesRegex(SyncError, '“Peak”'):
+                step()
+
+    def test_a_playlist_file_export_leaves_out_an_unsupported_one_and_names_it(self):
+        self.make_smart('mixName')
+        report = self.engine().export_m3u(self.settings, None, self.tmp / 'lists', source='rekordbox')
+        self.assertEqual([path.name for path in (self.tmp / 'lists').iterdir()], ['Set.m3u8'])
+        self.assertIn('“Peak”', report['warnings'][0]['message'])
+
+    def test_a_locked_grid_with_no_bpm_in_serato_gets_one(self):
+        lock = {'Serato Markers2': encode_markers([('BPMLOCK', b'\1')])}
+        steady = {'Serato BeatGrid': beatgrid([(2., 1, 122.)])}
+        variable = {'Serato BeatGrid': beatgrid(variable_beats())}
+        native = {'Serato Tempo Map': tempo_map(2., 121.53)}
+        cases = ((lock | steady, 122), (lock | variable, 128), (lock | native, 121.53), (lock, 128))
+        for number, (tags, expected) in enumerate(cases):
+            for known in (False, True):
+                with self.subTest(case=number, known=known):
+                    self.tearDown()
+                    self.setUp()
+                    write_tags(self.songs[0], tags)
+                    if known:
+                        self.serato("insert into asset(id,revision,portable_id,type,name) values(1,1,?,'audio','Mine')",
+                                    str(self.songs[0])[1:])
+                        song = {'path': str(self.songs[0]), 'title': 'App', 'bpm': 128}
+                        self.sync(self.engine(), source=ListSource('Friday', [song]))
+                    self.sync(self.engine())
+                    self.assertEqual(self.serato('select bpm from asset where portable_id=?', str(self.songs[0])[1:]),
+                                     [(expected,)])
+
+    def test_a_send_without_details_fills_in_only_a_missing_bpm(self):
+        write_tags(self.songs[0], {'Serato Markers2': encode_markers([('BPMLOCK', b'\1')])})
+        self.serato("insert into asset(id,revision,portable_id,type,name) values(1,1,?,'audio','Mine')",
+                    str(self.songs[0])[1:])
+        source = ListSource('Friday', [{'path': str(self.songs[0]), 'title': 'App', 'genre': 'House', 'bpm': 128}])
+        source.has_details = False
+        self.sync(self.engine(), source=source, tags=False)
+        self.assertEqual(self.serato('select name,genre,bpm from asset'), [('Mine', '', 128)])
+
     def test_a_locked_serato_grid_and_its_bpm_are_kept(self):
         for locked_in_library in (False, True):
             for tags in (False, True):
@@ -1101,6 +1215,13 @@ class FromSerato(SyncCase):
             engine.restore(report['id'])
         self.serato("update container set name='Changed' where id=3")
         self.assertEqual(engine.export_xml(report['id']), text)
+
+    def test_a_crate_with_songs_and_crates_counts_as_a_playlist(self):
+        engine = self.engine()
+        count = lambda: engine.preview_xml(self.settings, ['2'])['summary']['playlists']
+        bare = count()
+        self.serato('insert into container_asset(revision,container_id,space_asset_id,list_order) values(1,2,1,1)')
+        self.assertEqual(count(), bare + 1)
 
     def test_only_the_chosen_branch_is_exported(self):
         engine = self.engine()

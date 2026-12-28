@@ -172,21 +172,21 @@ def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_dat
         # Update revision before row mutations so Serato's own triggers see it.
         conn.execute('update serato set revision=?',(revision,))
         conn.execute('update master set revision=?',(revision,))
-        assets={}
-        for row in conn.execute('select * from asset'):
+        # Serato DJ can hold one file twice, under its folder and under a link to it. The oldest entry stands for both.
+        assets,exact,folded={},{},defaultdict(list)
+        for row in conn.execute('select * from asset order by id'):
             check_cancel()
-            original_pid=row['portable_id']
-            pid=portable(track_path(original_pid, library_path)) if original_pid else ''
-            if pid in assets: raise SyncError(f'Duplicate destination asset path: {pid}')
-            assets[pid]=dict(row)
+            asset,original_pid=dict(row),row['portable_id']
+            path=track_path(original_pid, library_path) if original_pid else None
+            pid=portable(path) if path else ''
+            assets.setdefault(pid,asset)
+            if path: exact.setdefault(str(path),asset)
+            for spelling in {case_key(pid), case_key(original_pid or '')}:
+                folded[spelling].append(asset)
         composed={}
         for pid,asset in assets.items():
             form=normalize('NFC',pid)
             composed[form]=None if form in composed else asset
-        folded=defaultdict(list)
-        for pid,asset in assets.items():
-            for spelling in {case_key(pid), case_key(asset['portable_id'] or '')}:
-                folded[spelling].append(asset)
         columns={r[1] for r in conn.execute('pragma table_info(asset)')}
         space_assets={r['asset_id']:r['id']
                       for r in conn.execute('select * from space_asset where space_id=?',(space,))}
@@ -203,7 +203,8 @@ def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_dat
                     "This song is on an external drive, which Cloud9Music can't sync to Serato DJ yet, so it was "
                     f'skipped. Move it to this Mac, then check again: {tr.path}'});continue
             pid=portable(tr.path)
-            old=assets.get(pid) or composed.get(normalize('NFC',pid))
+            old=(exact.get(str(Path(tr.path))) or exact.get(str(track_path(pid, library_path))) or assets.get(pid)
+                 or composed.get(normalize('NFC',pid)))
             # Entries differing only in accent form belong to the NFC lookup above.
             if not old and (colliding:=[asset for asset in folded.get(case_key(pid),())
                     if normalize('NFC',asset['portable_id'] or '')!=normalize('NFC',pid)]):
@@ -249,20 +250,25 @@ def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_dat
             if tr.last_played: library.note_loss('last_played','Serato DJ sets last played from its own history',tid)
             library.note_loss('gain','Cloud9Music does not carry gain',tid)
             database_locked = bool(old and old.get('is_beatgrid_locked'))
-            preserve_bpm = (review_audio(tr, old['portable_id'] if old else pid, database_locked)
-                            if review_audio else False)
-            if database_locked or preserve_bpm:
-                # Retain the destination BPM alongside a locked Serato beatgrid.
-                values['bpm'] = old.get('bpm') if old else None
+            kept_bpm = (review_audio(tr, old['portable_id'] if old else pid, database_locked)
+                        if review_audio else None)
+            if kept_bpm is None and database_locked: kept_bpm = 0
+            bpm_missing = False
+            if kept_bpm is not None:
+                # A locked grid keeps the BPM Serato DJ shows for it.
+                serato_bpm = old.get('bpm') if old else None
+                values['bpm'] = serato_bpm or kept_bpm or values['bpm']
+                bpm_missing = not serato_bpm
             if old:
+                if not update_existing:
+                    values = {'bpm': values['bpm']} if bpm_missing else {}
                 values={k:v for k,v in values.items() if v not in (None,'',0,'0')}
-                values['portable_id']=old['portable_id']
-                values['file_name']=old['file_name']
+                if update_existing: values.update(portable_id=old['portable_id'],file_name=old['file_name'])
                 aid=old['id']
                 differs=any((str(old.get(k))!=str(v)
                              if k in ('track_number','part_of_set') and old.get(k) is not None else old.get(k)!=v)
                             for k,v in values.items())
-                if update_existing and differs:
+                if differs:
                     conn.execute('update asset set '+','.join(k+'=?' for k in values)+',revision=? where id=?',
                                  (*values.values(),revision,aid))
                     changes['tracks_updated']+=1
@@ -356,7 +362,8 @@ def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_dat
                 changes['memberships_changed']+=1
             done[pl.id]=cid;visiting.remove(pl.id);return cid
         for pl in sorted(library.playlists,key=lambda p:(p.order,p.id)):sync_playlist(pl)
-        for removed in set(state['playlists'])-set(by_id)-{'__all_tracks__'} if all_tracks else ():
+        in_source=by_id.keys() | {row['id'] for row in library.choices} | {'__all_tracks__'}
+        for removed in set(state['playlists'])-in_source if all_tracks else ():
             changes['warnings'].append({'code':'removed_playlist','message':
                 f'Previously synced playlist {removed} no longer exists; its Serato DJ crate is retained.'})
         changed=any(changes[k] for k in changes if k!='warnings')
@@ -376,8 +383,8 @@ def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_dat
     finally:conn.close()
 
 
-def finalize_grid_assets(database, locks, sizes, revision_started):
-    """Apply only reviewed locks and measured file sizes to a private installation copy."""
+def finalize_sizes(database, sizes, revision_started):
+    """Apply the measured file sizes to a private installation copy."""
     with sqlite3.connect(database) as conn:
         space, _ = validate(conn)
         revision = conn.execute('select revision from serato').fetchone()[0]
@@ -387,12 +394,10 @@ def finalize_grid_assets(database, locks, sizes, revision_started):
             conn.execute('update master set revision=?', (revision,))
             conn.execute('update space set revision=? where id=?', (revision, space))
         # The NOCASE index narrows the search. Also require the exact reviewed spelling.
-        for pid in locks | sizes.keys():
+        for pid, size in sizes.items():
             changed = conn.execute(
-                'update asset set revision=?, file_size=coalesce(?,file_size), '
-                'is_beatgrid_locked=case when ? then 1 else is_beatgrid_locked end '
-                'where portable_id=? collate nocase and portable_id=?',
-                (revision, sizes.get(pid), pid in locks, pid, pid))
+                'update asset set revision=?, file_size=? where portable_id=? collate nocase and portable_id=?',
+                (revision, size, pid, pid))
             if changed.rowcount != 1:
                 raise SyncError('Reviewed Serato track changed before finalizing beatgrids')
         check_integrity(conn)

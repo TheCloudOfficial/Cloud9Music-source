@@ -13,6 +13,7 @@ from mutagen.wave import WAVE
 from mutagen.aiff import AIFF
 from mutagen.flac import FLAC
 from mutagen.mp4 import MP4, MP4FreeForm, AtomDataType
+from .grid import decode_grid
 from .model import effective_color_rgb
 from .safety import (SyncError, clone_file, cloud_only, discard_copy, file_stamp, plain_error, replace_unchanged,
                      stat_stamp)
@@ -154,8 +155,18 @@ def _tempo_map_matches(data: bytes, grid: bytes) -> bool:
         return False
 
 
-def build_tags(track, old, *, lock_variable_grids=False, database_locked=False, grid_plan=None,
-               losses=None) -> tuple[dict, list[str]]:
+def kept_grid_bpm(tags):
+    """The tempo of the beat grid in a song's tags. 0 when there is no grid, or when its tempo changes."""
+    tempo = tags.get('Serato Tempo Map', b'')
+    if len(tempo) == len(tempo_map(0.0, 0.0)):
+        first, bpm = struct.unpack_from('>d', tempo, 4)[0], struct.unpack_from('>d', tempo, 24)[0]
+        if tempo == tempo_map(first, bpm) and math.isfinite(bpm) and bpm > 0:
+            return bpm
+    segments = decode_grid(tags.get('Serato BeatGrid', b'')) or []
+    return round(segments[0]['bpm'], 3) if len(segments) == 1 else 0
+
+
+def build_tags(track, old, *, database_locked=False, grid_plan=None, losses=None) -> tuple[dict, list[str]]:
     new=dict(old); warnings=[]; lose=losses.append if losses is not None else (lambda _: None)
     cues={}; memory=[];loops=[]
     entries = (decode_markers(old['Serato Markers2']) if old.get('Serato Markers2')
@@ -168,22 +179,12 @@ def build_tags(track, old, *, lock_variable_grids=False, database_locked=False, 
         warnings.append('Unsupported source beatgrid. Existing Serato beatgrid preserved.')
     elif track.grid:
         grid = base64.b64decode(track.grid, validate=True)
-        from .grid import MAX_SOURCE_BEATS, _decode_segments
-        if not _decode_segments(grid, max_segments=MAX_SOURCE_BEATS):
+        if not decode_grid(grid):
             raise SyncError('Invalid source beatgrid. Existing tags preserved.')
     elif track.beats:
         grid = beatgrid(track.beats)
     locked = database_locked or locks == [b'\1']
     grid_differs = bool(grid and grid != old.get('Serato BeatGrid'))
-    # A single marker is a fixed grid. Never lock an unrelated grid already on disk.
-    want_lock = bool(lock_variable_grids and grid and struct.unpack_from('>I',grid,2)[0] > 1
-                     and not (locked and grid_differs))
-    add_lock = want_lock and locks != [b'\1']
-    if add_lock and old.get('Serato Markers_') and not old.get('Serato Markers2') and not track.cues:
-        # An empty modern marker set would mask the legacy cues on subsequent imports.
-        add_lock = False
-        want_lock = False
-        warnings.append('Skipped beatgrid lock to preserve legacy Serato cues. Lock the track in Serato.')
     if locked and grid_differs:
         warnings.append('Locked Serato beatgrid preserved. Unlock the track in Serato to replace its grid.')
     elif grid:
@@ -195,10 +196,6 @@ def build_tags(track, old, *, lock_variable_grids=False, database_locked=False, 
         elif not _tempo_map_matches(old['Serato Tempo Map'], grid):
             new['Serato Tempo Map'] = tempo_map(*struct.unpack_from('>ff', grid, 6))
         tempo_differs = new.get('Serato Tempo Map') != old['Serato Tempo Map']
-    if add_lock:
-        entries = [(kind, value) for kind, value in entries if kind != 'BPMLOCK']
-        entries.append(('BPMLOCK', b'\1'))
-        new['Serato Markers2'] = encode_markers(entries)
     color_rgb=effective_color_rgb(track)
     if color_rgb and not (track.cues or old.get('Serato Markers2') or not old.get('Serato Markers_')):
         lose(('color','Track color was not written to a file that has only legacy Serato cue tags'))
@@ -246,9 +243,8 @@ def build_tags(track, old, *, lock_variable_grids=False, database_locked=False, 
         new['Serato Markers_']=legacy_markers(cues,loops,color)
     if grid_plan is not None:
         grid_plan.update(grid_updates=int(tempo_differs or (grid_differs and not locked)),
-                         grid_locks=int(add_lock or (want_lock and not database_locked)),
-                         lock_asset=want_lock and not database_locked,
-                         locked_grids_skipped=int(grid_differs and locked), preserve_bpm=locked)
+                         locked_grids_skipped=int(grid_differs and locked),
+                         kept_bpm=kept_grid_bpm(old) if locked else None)
     return new,sorted(set(warnings))
 
 

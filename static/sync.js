@@ -180,7 +180,8 @@ window.C9Sync = (() => {
     const rows = t.order.filter((r) => m.get(r.id) === "true" && (!r.folder || crates));
     const what = many(rows.length, crates ? "crate" : "playlist");
     if (!rows.length || rows.some((r) => typeof r.songs !== "number")) return what;
-    const songs = many(rows.reduce((n, r) => n + r.songs, 0), "song");
+    const inside = new Set(rows.flatMap((r) => r.kids.map((k) => k.id)));   // a crate's number has its sub-crates in it
+    const songs = many(rows.reduce((n, r) => n + (inside.has(r.id) ? 0 : r.songs), 0), "song");
     return `${what}, ${rows.length > 1 ? "up to " : ""}${songs}`;   // a song can be in several
   }
 

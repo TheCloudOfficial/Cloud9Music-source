@@ -46,6 +46,7 @@ class During(unwritable.UnwritableCase):
 
         stack.enter_context(mock.patch.object(Engine, '_restore_song', restore_song))
         stack.enter_context(mock.patch.object(module, 'require_same_songs', check))
+        stack.enter_context(mock.patch.object(module, 'APPS_CHECK_SECONDS', 0))
         return self.engine(process_check)
 
     def test_one_that_becomes_so_during_the_undo_can_be_left(self):

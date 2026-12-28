@@ -28,8 +28,8 @@ def _text(value):
     return re.sub(r'[\ud800-\udfff]', '\ufffd', str(value or ''))
 
 
-def _choose(library, selected, excluded):
-    included, with_tracks = selected_branches(library.choices, selected, excluded)
+def _choose(library, selected):
+    included, with_tracks = selected_branches(library.choices, selected)
     library.playlists = [playlist for playlist in library.playlists if playlist.id in included]
     for playlist in library.playlists:
         if playlist.id not in with_tracks:
@@ -50,7 +50,7 @@ class FileSource:
         # An M3U line holds a label such as "Artist - Title", never the song's real details.
         self.has_details = self.path.suffix.lower() == '.xml'
 
-    def library(self, selected: list[str] | None = None, excluded: tuple = ()) -> Library:
+    def library(self, selected: list[str] | None = None) -> Library:
         before = fingerprint(self.path)
         library = read_any(self.path)
         if fingerprint(self.path) != before:
@@ -64,7 +64,7 @@ class FileSource:
                             'folder': playlist.folder} for playlist in library.playlists]
         # The writers list each missing song themselves.
         library.warnings = [warning for warning in library.warnings if warning['code'] != 'playlist_missing']
-        return _choose(library, selected, excluded)
+        return _choose(library, selected)
 
 
 class ListSource:
@@ -77,7 +77,7 @@ class ListSource:
         self.key = 'list:' + normalize('NFC', self.label)
         self.songs = songs
 
-    def library(self, selected: list[str] | None = None, excluded: tuple = ()) -> Library:
+    def library(self, selected: list[str] | None = None) -> Library:
         library = Library()
         playlist = Playlist(_scoped(self.key, ''), self.label)
         for number, song in enumerate(self.songs):
@@ -90,4 +90,4 @@ class ListSource:
             playlist.tracks.append(ident)
         library.playlists.append(playlist)
         library.choices = [{'id': playlist.id, 'parent': 'root', 'name': playlist.name, 'folder': False}]
-        return _choose(library, selected, excluded)
+        return _choose(library, selected)

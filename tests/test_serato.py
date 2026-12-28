@@ -4,6 +4,7 @@ Run: .venv/bin/python -m unittest tests.test_serato
 """
 import io
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -315,6 +316,118 @@ class AnalysisKeepsAndSurvives(unittest.TestCase):
         self.addCleanup(self.a.chmod, 0o644)
         with self.assertRaisesRegex(serato.SendError, r"restore: a\.wav\. Make .*damaged: b\.wav\. Put"):
             serato.undo(self.data)
+
+    def put(self, f, markers=None, genre=None):
+        """What another program writes into a song: a whole Serato Markers2 frame, or a genre."""
+        import analysis
+        import seratotags as st
+        if markers is not None:
+            st.write(str(f), {"Serato Markers2": markers})
+        if genre is not None:
+            analysis.write_tags(str(f), None, None, genre)
+
+    def with_a_cue(self, f):
+        import seratotags as st
+        entries = st.read_markers2(self.frames(f)["Serato Markers2"]) + [("CUE", b"\0\5\0\0\1\0\0\1\2\3\0\0Mine\0")]
+        return st.wrap_markers2(b"".join(st._entry(n, d) for n, d in entries))
+
+    def test_undo_leaves_a_song_changed_after_the_send_and_puts_back_the_rest(self):
+        for older in (False, True):
+            with self.subTest(older=older):
+                rep = self.send(self.a, self.b)
+                manifest = Path(rep["backup"]) / "manifest.json"
+                if older:
+                    self.forget_what_was_written(manifest)
+                sent = self.frames(self.a)["Serato Markers2"]
+                mine = self.with_a_cue(self.a)
+                self.put(self.a, mine)
+                with self.assertRaisesRegex(serato.SendError, "1 of 2 files.*changed after.*: a.wav.*Undo again"):
+                    serato.undo(self.data)
+                self.assertEqual(self.frames(self.a)["Serato Markers2"], mine)
+                self.assertEqual(self.frames(self.b), self.before)
+                self.assertEqual(list(json.loads(manifest.read_text())["tags"]), [str(self.a)])
+                self.put(self.a, sent)
+                serato.undo(self.data)
+                self.assertEqual((self.frames(self.a), manifest.parent.exists()), (self.before, False))
+
+    @staticmethod
+    def forget_what_was_written(manifest):
+        saved = json.loads(manifest.read_text())
+        for entry in saved["tags"].values():
+            entry.pop("wrote", None)
+        manifest.write_text(json.dumps(saved))
+
+    def test_undo_of_a_record_with_nothing_to_compare_works_as_before(self):
+        rep = self.send(self.a)
+        self.forget_what_was_written(Path(rep["backup"]) / "manifest.json")
+        (self.data / "sent-serato.json").unlink()
+        serato.undo(self.data)
+        self.assertEqual(self.frames(self.a), self.before)
+
+    def test_undo_never_drops_a_genre_added_after_the_send(self):
+        import mutagen
+        self.send(self.a)
+        self.put(self.a, genre="House")
+        with self.assertRaisesRegex(serato.SendError, "changed after"):
+            serato.undo(self.data)
+        self.assertEqual(list(mutagen.File(str(self.a)).tags["TCON"].text), ["House"])
+
+    def test_undo_counts_a_song_that_already_went_back(self):
+        rep = self.send(self.a)
+        manifest = (Path(rep["backup"]) / "manifest.json").read_text()
+        serato.undo(self.data)
+        Path(rep["backup"]).mkdir()
+        (Path(rep["backup"]) / "manifest.json").write_text(manifest)
+        serato.undo(self.data)
+        self.assertFalse(Path(rep["backup"]).exists())
+
+    def test_a_changed_song_never_blocks_undo_of_the_send_before(self):
+        self.send(self.b)
+        rep = self.send(self.a)
+        self.put(self.a, self.with_a_cue(self.a))
+        with self.assertRaisesRegex(serato.SendError, "changed after.*goes on to the send before"):
+            serato.undo(self.data)
+        self.assertNotEqual(self.frames(self.b), self.before)
+        self.assertEqual(serato.undo(self.data)["kind"], "analysis")
+        self.assertEqual(self.frames(self.b), self.before)
+        with self.assertRaisesRegex(serato.SendError, "changed after"):
+            serato.undo(self.data)
+        self.assertTrue(Path(rep["backup"]).exists())
+
+    def test_undo_names_a_full_disk_and_stays_available(self):
+        import errno
+        import mutagen
+        from mutagen.wave import WAVE
+        self.send(self.a, self.b)
+        full = mutagen.MutagenError(OSError(errno.ENOSPC, "No space left on device"))
+        with mock.patch.object(WAVE, "save", side_effect=full), \
+                self.assertRaisesRegex(serato.SendError, "disk is full. Free some space.*Undo again") as caught:
+            serato.undo(self.data)
+        self.assertNotIn("writable", str(caught.exception))
+        serato.undo(self.data)
+        self.assertEqual((self.frames(self.a), self.frames(self.b)), (self.before, self.before))
+
+    def test_a_full_drive_is_named_by_the_songs_own_path(self):
+        import errno
+        import mutagen
+        import seratotags as st
+        full = mutagen.MutagenError(OSError(errno.ENOSPC, "No space left on device"))
+        drive = os.path.realpath(self.a.parent)
+        real = os.path.ismount
+        with mock.patch.object(st, "write", side_effect=full), \
+                mock.patch("os.path.ismount", lambda p: os.path.realpath(p) == drive or real(p)):
+            why = self.send(self.a)["skipped"][0]["why"]
+        self.assertRegex(why, f"^The disk “{self.a.parent.name}” is full")
+
+    def test_a_full_disk_is_named(self):
+        import errno
+        import seratotags as st
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(st, "write", side_effect=full):
+            self.assertRegex(self.send(self.a)["skipped"][0]["why"], "disk is full. Free some space")
+        with mock.patch.object(serato, "_atomic", side_effect=full), \
+                self.assertRaisesRegex(serato.SendError, "disk is full. Free some space on it, then try again"):
+            self.send(self.a)
 
     def test_a_drive_is_away_only_when_its_volume_folder_is_missing(self):
         with mock.patch.object(serato.os.path, "isdir", lambda p: p == "/Volumes/Here"):

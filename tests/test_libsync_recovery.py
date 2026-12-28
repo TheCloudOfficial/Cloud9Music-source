@@ -185,6 +185,7 @@ class Undo(RecoveryCase):
             if list(self.songs[0].parent.glob('.~c9-*-0000000.wav')):
                 write_tags(self.songs[0], mine)
 
+        self.patch('libsync.engine.APPS_CHECK_SECONDS', 0)
         with self.assertRaisesRegex(SyncError, 'changed after the sync'):
             self.engine(edit).restore(report['id'])
         self.assertEqual(read_tags(self.songs[0]), mine)
@@ -836,6 +837,15 @@ class Backups(RecoveryCase):
         engine.restore(first)
         self.assertPutBack()
 
+    def test_sends_and_syncs_each_keep_their_own_backups(self):
+        self.patch('libsync.engine.KEPT_BACKUPS', 2)
+        engine = self.engine()
+        synced = [self.sync(engine, destination_mode='new')['id']]
+        sent = [self.send(engine, f'Set {number}') for number in range(4)]
+        self.assertEqual(self.jobs(), {*synced, *sent[-2:]})
+        synced += [self.sync(engine, destination_mode='new')['id'] for _ in range(2)]
+        self.assertEqual(self.jobs(), {*synced[-2:], *sent[-2:]})
+
     def test_expired_reviews_go_when_a_review_starts(self):
         engine = self.engine()
         for review in (engine.preview, engine.preview_xml):
@@ -1122,6 +1132,64 @@ class Drives(RecoveryCase):
                     self.engine().restore(report['id'])
                 self.assertPutBack()
 
+    def watched(self):
+        """An engine whose check for open DJ apps is slow to reach, with a log of the checks, writes and swaps."""
+        log, apps, clock = [], [], [100.]
+        real_write, real_swap = tags_module.replace_unchanged, module.replace_unchanged
+
+        def check():
+            log.append('check')
+            if apps:
+                raise SyncError(f'Quit {apps[0]} first, then try again.')
+
+        def write(*args):
+            log.append('song')
+            return real_write(*args)
+
+        def swap(*args):
+            log.append('library')
+            return real_swap(*args)
+
+        self.patch('libsync.tags.replace_unchanged', write)
+        self.patch('libsync.engine.replace_unchanged', swap)
+        self.patch('libsync.engine.time.monotonic', lambda: clock[0])
+        return self.engine(check), log, apps, clock
+
+    def test_one_check_for_open_apps_serves_many_songs(self):
+        for number in range(3):
+            self.add_cue(str(number + 1), start=500 + number)
+        engine, log, _, _ = self.watched()
+        ident = engine.preview(self.settings, None)['id']
+        engine.apply(ident, tags=True)
+        written = log.copy()
+        log.clear()
+        engine.restore(ident)
+        for steps in (written, log):
+            first, last = steps.index('song'), len(steps) - 1 - steps[::-1].index('song')
+            self.assertEqual(steps[first - 1], 'check')
+            self.assertEqual(steps[first:last + 1], ['song'] * 3)
+            self.assertEqual(steps[steps.index('library') - 1], 'check')
+
+    def test_an_app_opened_between_songs_stops_the_work_within_a_second(self):
+        for number in range(3):
+            self.add_cue(str(number + 1), start=500 + number)
+        engine, log, apps, clock = self.watched()
+        real = module.write_tags
+
+        def write(*args, **options):
+            real(*args, **options)
+            apps[:] = ['Serato DJ Pro']
+            clock[0] += 1
+
+        ident = engine.preview(self.settings, None)['id']
+        with mock.patch.object(module, 'write_tags', write), self.assertRaisesRegex(SyncError, 'Quit Serato DJ Pro'):
+            engine.apply(ident, tags=True)
+        self.assertEqual(log.count('song'), 1)
+        self.assertNotIn('library', log)
+        apps.clear()
+        engine.restore(ident)
+        self.assertPutBack()
+
     def test_a_full_disk_is_named(self):
         full = OSError(errno.ENOSPC, 'No space left on device', '.~c9-copy')
         engine = self.engine()
@@ -1170,7 +1238,7 @@ class SongDetails(RecoveryCase):
                 self.assertPutBack()
                 self.assertEqual(self.read_details(), self.details)
                 report = engine.preview(self.settings, None)
-                with mock.patch.object(module, 'finalize_grid_assets', side_effect=OSError('failed')), \
+                with mock.patch.object(module, 'finalize_sizes', side_effect=OSError('failed')), \
                         mock.patch.object(engine, '_install_database', side_effect=OSError('failed')):
                     with self.assertRaisesRegex(SyncError, 'were put back'):
                         engine.apply(report['id'], tags=True)
@@ -1337,6 +1405,7 @@ class PartUndo(RecoveryCase):
                 if list(song.parent.glob('.~c9-*')):
                     write_tags(song, {})
 
+        self.patch('libsync.engine.APPS_CHECK_SECONDS', 0)
         with self.assertRaises(SyncError) as caught:
             self.engine(edit).restore(ident)
         self.assertEqual([entry['path'] for entry in caught.exception.kept], [str(self.songs[1])])
@@ -1372,8 +1441,7 @@ class PartUndo(RecoveryCase):
                     engine.restore(sent[-1])
                 self.assertTrue((self.state / 'jobs' / ident).exists())
                 for number in range(3):
-                    source = ListSource(f'New {number}', [{'path': str(self.songs[2]), 'title': 'Three'}])
-                    self.sync(engine, source=source)
+                    self.sync(engine, destination_mode='new')
                 self.assertFalse((self.state / 'jobs' / ident).exists())
 
     def record(self, ident, index):

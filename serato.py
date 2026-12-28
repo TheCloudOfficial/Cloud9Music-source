@@ -15,6 +15,7 @@ they are. Crates go under a "Cloud9Music" parent crate.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -22,12 +23,12 @@ import sqlite3
 import struct
 import subprocess
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import faults
 from libsync.engine import UNFINISHED, Engine, Settings, load_json
-from libsync.safety import SyncError, plain_error, running_dj_apps
+from libsync.safety import SyncError, disk_full, plain_error, running_dj_apps
 from libsync.serato_library import default_path
 from libsync.sources import ListSource
 from version import APP_VERSION
@@ -47,6 +48,24 @@ def tagged(path: str, before: os.stat_result) -> None:
 
 class SendError(Exception):
     pass
+
+
+def _plain(e: Exception, path: str | Path = Path.home()) -> str | None:
+    """A sentence with a next step for a full disk or a file that may not be opened. None for any other error.
+    path is where the work was, for an error that names no file."""
+    file = getattr(e, "filename2", None) or getattr(e, "filename", None)
+    plain = plain_error(e, os.path.abspath(os.fsdecode(file) if file else path))
+    return None if plain is e else str(plain)
+
+
+@contextmanager
+def _plain_errors():
+    try:
+        yield
+    except Exception as e:
+        if said := _plain(e):
+            raise SendError(said) from e
+        raise
 
 
 # ---------------------------------------------------------------- the record format
@@ -238,7 +257,7 @@ def _said(e: Exception, cause: BaseException | None = None) -> str:
         faults.report(e)
         return (f"Cloud9Music couldn't open or change your Serato library ({error.strerror}). Make sure you can read "
                 f"and write the files in {folder}, then try again.")
-    return str(e) if isinstance(e, SyncError) else faults.report(e)
+    return str(e) if isinstance(e, SyncError) else _plain(e) or faults.report(e)
 
 
 def _send_serato4(name: str, songs: list[dict], data_dir: Path) -> dict:
@@ -291,6 +310,7 @@ def _undo_serato4(m: dict, bdir: Path, data_dir: Path) -> dict:
 
 
 # ---------------------------------------------------------------- send and undo
+@_plain_errors()
 def send_crate(name: str, songs: list[dict], data_dir: Path) -> dict:
     """songs: [{path, title, artist, genre, bpm, key, duration}]. One crate, in Serato DJ 4's library if
     there is one, else in each drive's older library."""
@@ -358,41 +378,63 @@ def send_crate(name: str, songs: list[dict], data_dir: Path) -> dict:
 
 def _atomic(f: Path, data: bytes) -> None:
     tmp = f.with_name(f.name + ".c9tmp")
-    tmp.write_bytes(data)
+    try:
+        tmp.write_bytes(data)
+    except OSError as e:
+        e.filename = e.filename or str(tmp)                  # names the disk that is full
+        raise
     tmp.replace(f)
 
 
-def last_backup(data_dir: Path) -> Path | None:
+def _backups(data_dir: Path) -> list[Path]:
+    """The sends that can be undone, newest first."""
     root = data_dir / "serato-backups"
-    done = sorted(d for d in root.iterdir() if (d / "manifest.json").exists()) if root.exists() else []
-    return done[-1] if done else None
+    return sorted((d for d in root.iterdir() if (d / "manifest.json").exists()), reverse=True) if root.exists() else []
 
 
+@_plain_errors()
 def undo(data_dir: Path) -> dict:
     """Put Serato's files back as they were before the last send."""
     if running():
         raise SendError("Serato DJ is open. Quit it first, then undo.")
-    bdir = last_backup(data_dir)
-    if not bdir:
-        raise SendError("There's nothing to undo.")
-    m = json.loads((bdir / "manifest.json").read_text())
-    if m.get("kind") == "serato4":
-        return _undo_serato4(m, bdir, data_dir)
-    if m.get("kind") == "analysis":
-        failed, damaged, restored = _undo_analysis(m, data_dir)
-        if failed:
-            _atomic(bdir / "manifest.json", json.dumps({**m, "tags": failed}).encode())
-            said = f"Undo restored {restored} of {restored + len(failed)} files."
-            blocked = [os.path.basename(p) for p in failed if p not in damaged]
-            if blocked:
-                said += (f" It couldn't restore: {', '.join(blocked)}. Make them writable or connect their drive, "
-                         "then use Undo again.")
-            if damaged:
-                said += (f" These files are damaged: {', '.join(os.path.basename(p) for p in damaged)}. Put a good "
-                         "copy in the same place or delete the damaged file, then use Undo again.")
-            raise SendError(said)
-        shutil.rmtree(bdir, ignore_errors=True)
-        return {"undone": m["crate"], "kind": "analysis"}
+    left = "There's nothing to undo."
+    for bdir in _backups(data_dir):
+        m = json.loads((bdir / "manifest.json").read_text())
+        if m.get("kind") == "serato4":
+            return _undo_serato4(m, bdir, data_dir)
+        if m.get("kind") != "analysis":
+            return _undo_files(m, bdir)
+        reasons, restored = _undo_analysis(m, data_dir)
+        if not reasons:
+            shutil.rmtree(bdir, ignore_errors=True)
+            return {"undone": m["crate"], "kind": "analysis"}
+        only_changed = not restored and set(reasons.values()) == {"changed"}
+        _atomic(bdir / "manifest.json", json.dumps(
+            {**m, "tags": {p: m["tags"][p] for p in reasons}, "told": True}).encode())
+        left = _not_restored(reasons, restored)
+        if not (only_changed and m.get("told")):
+            break
+    raise SendError(left)
+
+
+def _not_restored(reasons: dict[str, str], restored: int) -> str:
+    said = f"Undo restored {restored} of {restored + len(reasons)} files."
+    for reason, before, after in (
+            ("blocked", "It couldn't restore", "Make them writable or connect their drive, then use Undo again."),
+            ("damaged", "These files are damaged", "Put a good copy in the same place or delete the damaged file, then "
+                                                   "use Undo again."),
+            ("changed", "These songs changed after the send, so they stay as they are now",
+             "To restore them too, first undo what changed them, such as a sync in the Sync tab, then use Undo again. "
+             "If they are still changed then, Undo goes on to the send before this one.")):
+        names = ", ".join(os.path.basename(p) for p, why in reasons.items() if why == reason)
+        if names:
+            said += f" {before}: {names}. {after}"
+    for full in sorted(set(reasons.values()) - {"blocked", "damaged", "changed"}):
+        said += f" {full.replace('try again', 'use Undo again')}"
+    return said
+
+
+def _undo_files(m: dict, bdir: Path) -> dict:
     for orig, saved in m["files"]:
         shutil.copy2(bdir / saved, orig)
     for f in m["new_files"]:
@@ -465,9 +507,15 @@ def _frames_of(tags) -> dict[str, bytes]:
                                                                                     "Serato Markers2")}
 
 
+def _held(f) -> dict:
+    """What Undo would replace in a song."""
+    tags = f.tags if f is not None and hasattr(f.tags, "getall") else {}
+    return {"frames": {k: base64.b64encode(v).decode() for k, v in _frames_of(tags).items()} if tags else {},
+            "text": {k: [str(t) for t in tags[k].text] for k in ("TBPM", "TKEY", "TCON") if k in tags}}
+
+
 def _send_file(path: str, r: dict, hot_cues: bool, ours: dict, saved: dict, report: dict) -> str | None:
     """One file's part of send_analysis: the reason it was skipped, or None once it is written."""
-    import base64
     import mutagen
     import analysis
     import hotcues
@@ -515,18 +563,24 @@ def _send_file(path: str, r: dict, hot_cues: bool, ours: dict, saved: dict, repo
         now = os.stat(path)
         if (now.st_mtime_ns, now.st_size) == (before.st_mtime_ns, before.st_size):
             del saved[path]                              # untouched: Undo must not try to rewrite it
+        else:
+            with suppress(Exception):                    # a damaged file: Undo says so
+                saved[path]["wrote"] = _held(mutagen.File(path))
         raise
     ours[path] = {"m2": base64.b64encode(fr["Serato Markers2"]).decode(),
                   "keep": [[n, base64.b64encode(d).decode()] for n, d in theirs]}
     try:
         analysis.write_tags(path, r.get("bpm"), r.get("key"), None)
     finally:
+        with suppress(Exception):
+            saved[path]["wrote"] = _held(mutagen.File(path))
         tagged(path, before)
     report["hot_cues"] += len(cues)
     report["kept_yours"] += kept
     return None
 
 
+@_plain_errors()
 def send_analysis(items: list[dict], data_dir: Path, hot_cues: bool = True) -> dict:
     """Write each analyzed track's beat grid (locked), hot cues, loops, BPM and key into its file, for Serato.
     Your colour, cues, loops and Flips in Serato stay: the app's cues go on free pads only, and never within a bar
@@ -557,6 +611,7 @@ def send_analysis(items: list[dict], data_dir: Path, hot_cues: bool = True) -> d
                     why = _send_file(path, it.get("result") or {}, hot_cues, ours, manifest["tags"], report)
                 except Exception as e:
                     why = faults.report(e)
+                    why = _plain(e, path) or why
             if why:
                 report["skipped"].append({"title": label, "why": why})
             else:
@@ -570,18 +625,31 @@ def send_analysis(items: list[dict], data_dir: Path, hot_cues: bool = True) -> d
     return report
 
 
-def _undo_analysis(m: dict, data_dir: Path) -> tuple[dict[str, dict], list[str], int]:
-    """Restore each file's tags: (manifest entries that couldn't be restored, which of them are damaged, files
-    restored)."""
-    import base64
+def _undo_analysis(m: dict, data_dir: Path) -> tuple[dict[str, str], int]:
+    """Restore each file's tags: (why each of the others wasn't, files restored). The reason is "changed", "blocked",
+    "damaged", or the sentence that names a full disk."""
     import mutagen
     from mutagen.id3 import GEOB, TBPM, TCON, TKEY
-    failed, damaged, restored = {}, [], 0
+    sent_f, sent_before = data_dir / "sent-serato.json", m.get("sent_before") or {}
+    ours = json.loads(sent_f.read_text()) if sent_f.exists() else {}
+    left, restored = {}, 0
     for path, saved in m["tags"].items():
         try:
             before, f = os.stat(path), mutagen.File(path)
             if f.tags is None:
                 f.add_tags()
+            held = _held(f)
+            if held == {"frames": saved["frames"], "text": {k: v[1] for k, v in saved["text"].items() if v}}:
+                restored += 1
+                continue
+            if "wrote" in saved:
+                changed = held != saved["wrote"]
+            else:                                            # sent by an older version, which kept only the cues
+                cues = (ours.get(path) or {}).get("m2")
+                changed = cues is not None and held["frames"].get("Serato Markers2") != cues
+            if changed:
+                left[path] = "changed"
+                continue
             for desc in ("Serato Tempo Map", "Serato BeatGrid", "Serato Markers2"):
                 f.tags.delall(f"GEOB:{desc}")
             for desc, b64 in saved["frames"].items():
@@ -599,15 +667,16 @@ def _undo_analysis(m: dict, data_dir: Path) -> tuple[dict[str, dict], list[str],
             if isinstance(e, FileNotFoundError) and not _drive_away(path):
                 continue
             faults.report(e)
-            failed[path] = saved
-            if not isinstance(e, OSError) and not isinstance(e.args[0] if e.args else None, OSError):
-                damaged.append(path)                         # mutagen wraps the system's error for a locked file
-    sent_f, sent_before = data_dir / "sent-serato.json", m.get("sent_before") or {}
-    ours = json.loads(sent_f.read_text()) if sent_f.exists() else {}
-    for path in m["tags"].keys() - failed.keys():
+            # mutagen wraps the system's error for a locked file
+            cause = e.args[0] if e.args and isinstance(e.args[0], OSError) else e
+            if disk_full(cause):
+                left[path] = _plain(e, path)
+            else:
+                left[path] = "blocked" if isinstance(cause, OSError) else "damaged"
+    for path in m["tags"].keys() - left.keys():
         if path in sent_before:
             ours[path] = sent_before[path]
         else:
             ours.pop(path, None)
     _atomic(sent_f, json.dumps(ours).encode())
-    return failed, damaged, restored
+    return left, restored

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import struct
 import tempfile
 import subprocess
@@ -224,12 +225,17 @@ def discard_copy(path):
         path.unlink(missing_ok=True)
 
 
+def disk_full(error):
+    return (getattr(error, 'errno', None) in (errno.ENOSPC, errno.EDQUOT)
+            or getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL)
+
+
 def plain_error(error, path):
     """Name the disk when it is full, or the file that can't be opened. mutagen wraps the system's error."""
     if isinstance(error, SyncError):
         return error
     cause = error
-    while cause is not None and getattr(cause, 'errno', None) not in (errno.ENOSPC, errno.EDQUOT):
+    while cause is not None and not disk_full(cause):
         inner = cause.args[0] if cause.args and isinstance(cause.args[0], BaseException) else None
         cause = inner or cause.__cause__
     if cause is None:
@@ -301,7 +307,7 @@ class OperationLock:
 
 
 def _lock_directory():
-    # Library Sync uses this folder too, so the two apps never write the same library at once.
+    # Another app shares these locks, so the two never write the same library at once. The name must stay the same.
     return Path(tempfile.gettempdir()) / f'rb-to-serato-locks-{os.getuid()}'
 
 

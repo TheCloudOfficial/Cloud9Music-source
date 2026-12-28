@@ -19,7 +19,7 @@ from libsync.m3u_export import write_playlists  # noqa: E402
 from libsync.model import Cue, Library, Playlist, Track  # noqa: E402
 from libsync.safety import OperationCancelled, SyncError, file_stamp, fingerprint  # noqa: E402
 from libsync.serato_export import (append_grid, append_markers, crate_catalog, field_attributes,  # noqa: E402
-                                   make_export, read_crates, track_catalog)
+                                   make_export, read_crates)
 from libsync.serato_library import stage_library  # noqa: E402
 from libsync.tags import beatgrid, build_tags, encode_markers  # noqa: E402
 from libsync.xml_export import make_library_export  # noqa: E402
@@ -217,39 +217,15 @@ class SeratoToXml(SeratoCase):
         with self.assertRaisesRegex(SyncError, 'changed during export'):
             make_export(self.db, '2026-11-22', set(), no_check, read_cached_tags=changing)
 
-    def test_exclusion_preserves_parent_tracks_and_siblings(self):
-        paths = [self.song(f'{ident}.mp3') for ident in range(1, 5)]
-        for ident, parent, name, order in ((2, 1, 'Outer', 1), (3, 2, 'Parent', 1), (4, 3, 'Skip', 1),
-                                           (5, 4, 'Deep', 1), (6, 3, 'Keep', 2)):
-            self.add_crate(ident, parent, name, order)
-        for ident, path in enumerate(paths, 1):
-            self.add_asset(ident, path, (3, 4, 5, 6)[ident - 1])
-        for selected in (None, ['3']):
-            with self.subTest(selected=selected):
-                reads = []
-
-                def tags(path, stamp):
-                    reads.append(path)
-                    return {}
-
-                xml, _, rows, *_ = make_export(self.db, '2026-11-22', set(), no_check, selected,
-                                               read_cached_tags=tags, excluded=['4'])
-                self.assertEqual(reads, [paths[0], paths[3]])
-                self.assertEqual({row['id'] for row in rows}, {'2', '3', '6', '__all_tracks__'})
-                parent = ET.fromstring(xml).find("./PLAYLISTS/NODE/NODE/NODE/NODE[@Name='Parent']")
-                self.assertEqual([(p.get('Name'), [t.get('Key') for t in p]) for p in parent],
-                                 [('Parent', ['1']), ('Keep', ['4'])])
-        with self.assertRaisesRegex(SyncError, 'current library'):
-            make_export(self.db, '2026-11-22', set(), no_check, excluded=['unknown'])
-
     def one_track(self, drop=(), **columns):
         self.db = make_serato_db(self.tmp / f'{len(list(self.tmp.iterdir()))}.sqlite')
         for column in drop:
             self.change((f'alter table asset drop column {column}', ()))
         audio = self.song('a.mp3')
-        self.add_asset(1, audio, portable_id=str(audio).lstrip('/'), **{'name': 'One', **columns})
+        self.add_crate(2, 1, 'Set')
+        self.add_asset(1, audio, 2, portable_id=str(audio).lstrip('/'), **{'name': 'One', **columns})
         losses = []
-        xml, *_ = make_export(self.db, '2026-12-18', set(), no_check, include_all_tracks=True, losses=losses)
+        xml, *_ = make_export(self.db, '2026-12-18', set(), no_check, losses=losses)
         return ET.fromstring(xml).find('./COLLECTION/TRACK'), losses
 
     def test_writes_color_numbers_grouping_and_date_added(self):
@@ -291,10 +267,6 @@ class SeratoToXml(SeratoCase):
     def test_grouping_with_xml_specials_round_trips(self):
         self.assertEqual(self.one_track(grouping='A & B <c> "d"')[0].get('Grouping'), 'A & B <c> "d"')
 
-    def test_track_catalog_names_each_song(self):
-        self.add_asset(1, self.song('a.mp3'), artist='Artist', name='One')
-        self.assertEqual(track_catalog(self.db),
-                         [{'id': '1', 'name': 'One', 'artist': 'Artist', 'parent': 'root', 'folder': False}])
 
 
 class CratesAsLibrary(SeratoCase):

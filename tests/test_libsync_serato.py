@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from libsync.model import Library, Playlist, Track  # noqa: E402
 from libsync.safety import CratesChanged, SyncError  # noqa: E402
-from libsync.serato_library import default_path, finalize_grid_assets, stage_library  # noqa: E402
+from libsync.serato_library import default_path, finalize_sizes, stage_library  # noqa: E402
 from tests.libsync_helpers import make_serato_db  # noqa: E402
 
 MEMBER_NAMES = ('select a.file_name from container_asset ca join space_asset sa on sa.id=ca.space_asset_id'
@@ -352,6 +352,48 @@ class Staging(unittest.TestCase):
         self.assertIn('In the cloud, not on this Mac', message)
         self.assertNotIn('Dropbox', message)
 
+    def linked_entries(self):
+        """One song that Serato DJ holds twice: under its real folder and under a link to it."""
+        (self.tmp / 'real').mkdir()
+        (self.tmp / 'link').symlink_to(self.tmp / 'real')
+        self.song('real/a.wav')
+        return {name: str(self.tmp / name / 'a.wav') for name in ('real', 'link')}
+
+    def test_two_entries_for_one_file_use_the_exact_path_first(self):
+        paths = self.linked_entries()
+        for order in (('real', 'link'), ('link', 'real')):
+            for table in ('container_asset', 'space_asset', 'asset'):
+                self.change(f'delete from {table}')
+            for ident, name in enumerate(order, 1):
+                self.add_asset(ident, paths[name][1:])
+            for name in order:
+                with self.subTest(order=order, name=name):
+                    library = Library({'t': Track('t', paths[name], title='New')}, [Playlist('p', 'Set', tracks=['t'])])
+                    changes, state = stage_library(library, self.db, {})
+                    self.assertEqual(changes['tracks_added'], 0)
+                    self.assertEqual(self.rows('select a.portable_id from container_asset ca join space_asset sa on '
+                                               'sa.id=ca.space_asset_id join asset a on a.id=sa.asset_id where '
+                                               'ca.container_id=?', state['playlists']['p']), [(paths[name][1:],)])
+
+    def test_two_links_to_one_file_always_give_the_same_entry(self):
+        paths = self.linked_entries()
+        (self.tmp / 'other').symlink_to(self.tmp / 'real')
+        self.add_asset(7, paths['link'][1:])
+        self.add_asset(3, str(self.tmp / 'other' / 'a.wav')[1:])
+        for _ in range(2):
+            library = Library({'t': Track('t', paths['real'], title='New')}, [Playlist('p', 'Set', tracks=['t'])])
+            _, state = stage_library(library, self.db, {})
+            self.assertEqual(self.rows('select sa.asset_id from container_asset ca join space_asset sa on '
+                                       'sa.id=ca.space_asset_id where ca.container_id=?', state['playlists']['p']),
+                             [(3,)])
+        self.assertEqual(self.rows('select id from asset order by id'), [(3,), (7,)])
+
+    def test_two_entries_for_one_file_never_stop_another_song(self):
+        for ident, path in enumerate(self.linked_entries().values(), 1):
+            self.add_asset(ident, path[1:])
+        _, changes, _ = self.stage([Track('1', str(self.tmp / 'x.wav'))])
+        self.assertEqual(changes['tracks_added'], 1)
+
     def test_without_all_tracks_no_playlist_is_reported_as_removed(self):
         one = Library({'1': Track('1', self.song('a.wav'))}, [Playlist('one', 'One', tracks=['1'])])
         two = Library({'2': Track('2', self.song('b.wav'))}, [Playlist('two', 'Two', tracks=['2'])])
@@ -439,12 +481,14 @@ class Staging(unittest.TestCase):
         self.assertEqual(changes['tracks_updated'], 1)
         self.assertEqual(self.rows('select track_number,part_of_set from asset'), [('3', '2/2')])
 
-    def test_finalize_grid_assets_locks_and_sizes_only_the_reviewed_track(self):
+    def test_finalize_sizes_changes_only_the_reviewed_track(self):
         self.add_asset(1, 'music/a.wav')
-        finalize_grid_assets(self.db, {'music/a.wav'}, {'music/a.wav': 42}, False)
-        self.assertEqual(self.rows('select file_size,is_beatgrid_locked,revision from asset'), [(42, 1, 2)])
+        self.add_asset(2, 'music/b.wav')
+        finalize_sizes(self.db, {'music/a.wav': 42}, False)
+        self.assertEqual(self.rows('select file_size,revision from asset where id=1'), [(42, 2)])
+        self.assertEqual(self.rows('select revision from asset where id=2'), [(1,)])
         with self.assertRaisesRegex(SyncError, 'changed before finalizing'):
-            finalize_grid_assets(self.db, {'music/A.wav'}, {}, True)
+            finalize_sizes(self.db, {'music/A.wav': 42}, True)
 
     def test_default_path_is_the_serato_4_root_library(self):
         self.assertEqual(default_path(), Path.home() / 'Library/Application Support/Serato/Library/root.sqlite')

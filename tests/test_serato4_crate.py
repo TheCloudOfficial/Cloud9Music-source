@@ -236,10 +236,22 @@ class Refusals(Serato4Case):
         self.assertIn("OSError", log.getvalue())
 
     def test_a_full_disk_is_named(self):
-        for where, file in (("engine.replace_unchanged", None), ("engine.snapshot", str(self.root))):
+        for where, file in (("engine.replace_unchanged", None), ("engine.snapshot", str(self.root)),
+                            ("engine.snapshot", str(self.data / "before.sqlite"))):
             full = OSError(errno.ENOSPC, "No space left on device", file)
             with self.subTest(where=where), mock.patch(f"libsync.{where}", side_effect=full):
                 self.refused("disk.* is full. Free some space on it, then try again.$")
+
+    def test_a_full_disk_outside_the_engine_is_named(self):
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(serato, "_atomic", side_effect=full):
+            self.refused("disk is full. Free some space on it, then try again.$")
+        with mock.patch.object(serato, "Engine", side_effect=full):
+            self.refused("disk is full. Free some space on it, then try again.$")
+        self.patch("serato.LIBRARY4", self.tmp / "none.sqlite")
+        with mock.patch.object(serato, "_atomic", side_effect=full), \
+                self.assertRaisesRegex(serato.SendError, "disk is full. Free some space on it, then try again.$"):
+            self.send("Friday", self.songs[0])
 
     def test_an_unexpected_error_is_logged_and_shown_in_plain_words(self):
         log = io.StringIO()

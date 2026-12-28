@@ -10,7 +10,7 @@ from datetime import datetime
 from functools import lru_cache
 from dateutil.relativedelta import relativedelta
 from .model import (MY_TAG_COUNT_LIMIT, MY_TAG_DEPTH_LIMIT, REKORDBOX_COLORS, Cue, Track, Playlist, Library,
-                    canonical_date, grid_problem, metadata_label, selected_branches, selected_tracks, with_song_counts)
+                    canonical_date, grid_problem, metadata_label, selected_branches, with_song_counts)
 from .safety import SyncError, available, cloud_only, snapshot, file_stamp
 
 PALETTE = {1:0x3A59F6,5:0x6BB2F9,9:0x66DDFB,14:0x4EA192,18:0x51AE7B,22:0x6DDF46,
@@ -94,12 +94,6 @@ def playlist_catalog(snapshot_path):
         return with_song_counts(playlist_choices(playlists), playlist_song_counts(conn, playlists))
     finally:
         conn.close()
-
-
-def track_choices(content, artists):
-    return [{'id': str(r['ID']), 'name': r.get('Title') or r.get('FileNameL') or 'Untitled',
-             'artist': artists.get(str(r.get('ArtistID')), {}).get('Name') or '',
-             'parent': 'root', 'folder': False} for r in content]
 
 
 def compile_smart(xml):
@@ -264,10 +258,6 @@ def smart_song_counts(conn, playlists, columns):
     return counts
 
 
-def smart_matches(xml, data):
-    return matches(compile_smart(xml),data)
-
-
 def dropbox_roots():
     home = Path.home()
     cloud = home / 'Library/CloudStorage'
@@ -289,10 +279,6 @@ def dropbox_roots():
 
 def _placeholder_message(path):
     return f'In the cloud, not on this Mac. Make this file available offline, then check again: {path}'
-
-
-def resolve_music(row, cloud_roots=None, warn=None):
-    return classify_music(row, cloud_roots, warn)[0]
 
 
 def classify_music(row, cloud_roots=None, warn=None):
@@ -430,7 +416,7 @@ def read_beats(path):
 
 
 def read_library(path, workdir, analysis=True, progress=lambda text: None, check_cancel=lambda: None,
-                 selected=None, excluded=(), track_ids=None, mode=None, *, include_all_tracks=None):
+                 selected=None, *, include_all_tracks=None):
     path=Path(path).expanduser().resolve(); workdir=Path(workdir); workdir.mkdir(parents=True,exist_ok=True)
     lib=Library(); progress('Reading a private rekordbox snapshot…')
     lib.source_fingerprint=snapshot(path,workdir/'rekordbox.db')
@@ -447,17 +433,13 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
                 raise SyncError(f'Unsupported rekordbox schema: missing columns in {table}')
             if table == 'djmdContent' and not columns & {'FolderPath', 'OrgFolderPath', 'rb_LocalFolderPath'}:
                 raise SyncError('Unsupported rekordbox schema: missing content location columns')
-        track_mode = track_ids is not None and mode != 'library'
-        manual_ids = []
-        playlists = [] if track_mode else playlist_rows(c)
+        playlists = playlist_rows(c)
         lib.choices = playlist_choices(playlists)
-        filter_playlists = not track_mode and (selected is not None or bool(excluded))
         included, tracks_included = selected_branches(
-            lib.choices, selected, excluded, allow_empty=bool(track_ids) or include_all_tracks
-        ) if filter_playlists else (None, None)
+            lib.choices, selected, allow_empty=include_all_tracks) if selected is not None else (None, None)
         # Explicitly unchecked means playlist members only, even with every playlist selected.
-        scoped = track_mode or include_all_tracks is False or (filter_playlists and not include_all_tracks)
-        lookups, name = lookup_names(c)
+        scoped = include_all_tracks is False or (selected is not None and not include_all_tracks)
+        name = lookup_names(c)[1]
         mytags = song_tags(c)
         fields = smart_fields(name, mytags)
         colors = {str(r['ID']): r.get('Commnt') for r in rows(c, 'djmdColor')}
@@ -468,22 +450,17 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
         deleted = 0
         if 'rb_local_deleted' in {row[1] for row in c.execute('PRAGMA table_info("djmdContent")')}:
             deleted = c.execute('select count(*) from djmdContent where rb_local_deleted').fetchone()[0]
-        if track_mode or track_ids:
-            choices = track_choices(content, lookups['djmdArtist'])
-            manual_ids = selected_tracks(choices, track_ids)
-            if track_mode:
-                lib.choices = choices
         source_ids = {str(r['ID']) for r in content}
         memberships={}
-        for r in ([] if track_mode else rows(c,'djmdSongPlaylist')):
+        for r in rows(c,'djmdSongPlaylist'):
             check_cancel()
             if str(r['ContentID']) in source_ids:
                 memberships.setdefault(str(r['PlaylistID']),[]).append((r.get('TrackNo') or 0,str(r['ContentID'])))
-        static_ids = set(manual_ids) if track_mode else None
+        static_ids = None
         if scoped and tracks_included is not None and not any(
                 str(r['ID']) in tracks_included and r['Attribute'] == 4 for r in playlists):
             static_ids = {tid for pid, members in memberships.items() if pid in tracks_included
-                          for _, tid in members} | set(manual_ids)
+                          for _, tid in members}
         content_rows = {}
         for r in content:
             check_cancel()
@@ -551,15 +528,17 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
                 try:
                     query=compile_smart(r.get('SmartList') or '')
                     pl.tracks=[tid for tid,data in smartdata.items() if matches(query,data)]
-                    lib.warn('smart_snapshot', f'“{pl.name}” becomes a regular crate, refreshed each sync.')
-                except Exception as e:
-                    raise SyncError(f'Cannot evaluate intelligent playlist “{pl.name}”: {e}') from e
+                except Exception as error:
+                    lib.warn('smart_unsupported', f'“{pl.name}” was skipped, because Cloud9Music can\'t work out this '
+                             f'intelligent playlist ({error}). To sync its songs, make a regular playlist from them in '
+                             'rekordbox. A crate made from it earlier stays as it is.')
+                    continue
+                lib.warn('smart_snapshot', f'“{pl.name}” becomes a regular crate, refreshed each sync.')
             else: pl.tracks=[tid for _,tid in sorted(memberships.get(ident,[]))]
             lib.playlists.append(pl)
-        if track_mode or (selected == [] and not include_all_tracks):
-            lib.tracks = {tid: lib.tracks[tid] for tid in manual_ids}
-        if manual_ids:
-            lib.playlists.append(Playlist('__tracks__', 'Tracks', tracks=manual_ids))
+        skipped = [warning['message'] for warning in lib.warnings if warning['code'] == 'smart_unsupported']
+        if skipped and not include_all_tracks and all(pl.folder for pl in lib.playlists):
+            raise SyncError(skipped[0])
         if scoped:
             track_ids = {tid for pl in lib.playlists for tid in pl.tracks}
             lib.tracks = {tid: tr for tid, tr in lib.tracks.items() if tid in track_ids}

@@ -24,7 +24,7 @@ from sqlcipher3 import dbapi2 as cipher  # noqa: E402
 from libsync import rekordbox_library as reader  # noqa: E402
 from libsync.model import selected_branches  # noqa: E402
 from libsync.rekordbox_library import (classify_music, cue_slot, dropbox_roots, playlist_catalog,  # noqa: E402
-                                       read_beats, read_library, resolve_music, smart_matches)
+                                       compile_smart, matches, read_beats, read_library)
 from libsync.safety import SyncError, fingerprint, snapshot  # noqa: E402
 from libsync.tags import beatgrid  # noqa: E402
 
@@ -120,27 +120,25 @@ class Basics(Temp):
         rules = ('<NODE LogicalOperator="1">'
                  '<CONDITION PropertyName="genre" Operator="8" ValueLeft="house"/>'
                  '<CONDITION PropertyName="counter" Operator="3" ValueLeft="2"/></NODE>')
-        self.assertTrue(smart_matches(rules, {'genre': 'Tech House', 'counter': 3}))
-        self.assertFalse(smart_matches(rules, {'genre': 'Tech House', 'counter': 1}))
+        self.assertTrue(matches(compile_smart(rules), {'genre': 'Tech House', 'counter': 3}))
+        self.assertFalse(matches(compile_smart(rules), {'genre': 'Tech House', 'counter': 1}))
         with self.assertRaises(SyncError):
-            smart_matches('<NODE><CONDITION PropertyName="invented" Operator="1"/></NODE>', {})
+            compile_smart('<NODE><CONDITION PropertyName="invented" Operator="1"/></NODE>')
+
+    def test_a_chosen_folder_brings_its_branch_and_shows_its_ancestors(self):
+        choices = [{'id': ident, 'parent': parent} for ident, parent in
+                   (('outer', 'root'), ('other', 'outer'), ('parent', 'outer'), ('deep', 'parent'), ('low', 'deep'))]
+        self.assertEqual(selected_branches(choices, ['parent']),
+                         ({'outer', 'parent', 'deep', 'low'}, {'parent', 'deep', 'low'}))
+        self.assertEqual(selected_branches(choices, None), ({row['id'] for row in choices},) * 2)
+        for selected in ([], ['unknown']):
+            with self.assertRaisesRegex(SyncError, 'current library'):
+                selected_branches(choices, selected)
 
     def test_an_inaccessible_path_is_reported_as_unavailable(self):
         self.patch(Path, 'is_file', side_effect=PermissionError('denied'))
-        self.assertEqual(resolve_music({'FolderPath': '/another/user/song.mp3'}), '/another/user/song.mp3')
+        self.assertEqual(classify_music({'FolderPath': '/another/user/song.mp3'})[0], '/another/user/song.mp3')
 
-    def test_selected_branches_prunes_excluded_subtrees_and_keeps_ancestors(self):
-        choices = [{'id': ident, 'parent': parent} for ident, parent in
-                   (('outer', 'root'), ('parent', 'outer'), ('skip', 'parent'), ('deep', 'skip'), ('keep', 'parent'))]
-        for selected in (None, ['parent']):
-            with self.subTest(selected=selected):
-                included, tracks = selected_branches(choices, selected, ['skip'])
-                self.assertEqual(included, {'outer', 'parent', 'keep'})
-                self.assertEqual(tracks, {'outer', 'parent', 'keep'} if selected is None else {'parent', 'keep'})
-                with self.assertRaisesRegex(SyncError, 'current library'):
-                    selected_branches(choices, selected, ['unknown'])
-                self.assertEqual(selected_branches(choices, ['parent', 'deep'], ['skip']),
-                                 (included, {'parent', 'keep'}))
 
 
 class Reader(Temp):
@@ -396,13 +394,12 @@ class Selection(Temp):
             return original(row, *args)
 
         self.patch(reader, 'classify_music', side_effect=classify)
-        cases = ((['static'], [], '1', 'static'), (['smart'], [], '2', 'smart'),
-                 (['folder'], ['smart'], '1', 'static'), (None, ['smart', 'broken'], '1', 'static'))
+        cases = (('static', '1'), ('smart', '2'))
         before = fingerprint(source)
-        for index, (selected, excluded, expected, playlist) in enumerate(cases):
-            with self.subTest(selected=selected, excluded=excluded):
+        for index, (playlist, expected) in enumerate(cases):
+            with self.subTest(selected=playlist):
                 resolved.clear()
-                library = read_library(source, self.tmp / f'work{index}', selected=selected, excluded=excluded)
+                library = read_library(source, self.tmp / f'work{index}', selected=[playlist])
                 self.assertEqual(resolved, [expected])
                 self.assertEqual(list(library.tracks), [expected])
                 self.assertEqual([p.id for p in library.playlists], ['folder', playlist])
@@ -554,13 +551,12 @@ class DropboxPaths(Home):
     def test_a_cloud_relative_path_resolves_at_the_dropbox_root(self):
         path = self.cloud_file('contents_123/artist/edit.mp3')
         self.assertEqual(classify_music(cloud_row()), (str(path), 'dropbox'))
-        self.assertEqual(resolve_music(cloud_row()), str(path))
 
     def test_a_cloud_relative_path_resolves_under_the_rekordbox_folder(self):
         path = self.cloud_file('rekordbox/contents_123/artist/edit.mp3')
-        self.assertEqual(resolve_music(cloud_row()), str(path))
-        self.assertNotEqual(resolve_music(cloud_row(FileSize=7)), str(path))
-        self.assertNotEqual(resolve_music(cloud_row(ServiceID=0)), str(path))
+        self.assertEqual(classify_music(cloud_row())[0], str(path))
+        self.assertNotEqual(classify_music(cloud_row(FileSize=7))[0], str(path))
+        self.assertNotEqual(classify_music(cloud_row(ServiceID=0))[0], str(path))
 
     def test_a_path_outside_contents_resolves_under_the_rekordbox_folder(self):
         path = self.cloud_file('rekordbox/music/edit.mp3')
@@ -713,7 +709,7 @@ class Fields(Temp):
 
     def test_color_numbers_date_and_my_tags_are_read_in_every_mode(self):
         source = self.library()
-        for index, options in enumerate(({}, {'selected': ['list'], 'excluded': []})):
+        for index, options in enumerate(({}, {'selected': ['list']})):
             with self.subTest(options=options):
                 library = read_library(source, self.tmp / f'work{index}', **options)
                 one = library.tracks['1']
@@ -743,7 +739,7 @@ class Fields(Temp):
         for index, script in enumerate(('select 1;', 'drop table djmdColor; drop table djmdMyTag;')):
             with self.subTest(script=script):
                 change(source, script)
-                library = read_library(source, self.tmp / f'work{index}', selected=['list'], excluded=[])
+                library = read_library(source, self.tmp / f'work{index}', selected=['list'])
                 self.assertEqual(self.label_warnings(library), set())
                 self.assertEqual(library.tracks['1'].color, '')
 
