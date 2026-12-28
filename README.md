@@ -31,6 +31,8 @@ To run the tests:
 .venv/bin/python -m unittest discover tests
 ```
 
+To change how the app reads or writes rekordbox and Serato libraries, start with the code map in [AGENTS.md](AGENTS.md).
+
 Bug reports and feedback sent from the app go to the Cloud9Music team. In your own version, set `C9_SERVICE=""` to turn that off, or point it at a service of your own.
 
 ## License
