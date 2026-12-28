@@ -5,19 +5,32 @@ songs on that drive. Each holds `database V2` (every song Serato knows) and `Sub
 crate, listing its songs). Paths are stored without the leading "/", and relative to the drive's root on a
 drive. All of it is tagged records: a 4-letter tag, a 4-byte big-endian length, then the value (text is UTF-16).
 
+Serato DJ 4 has one library of its own instead, `root.sqlite`, and doesn't look at those files. When it is there, a
+crate goes through the Sync tab's engine (libsync) and the older files stay as they are.
+
 Sending a crate: Serato must be closed. The library file, the crate order and any crate being replaced are
 backed up first (Undo puts them back); songs not in Serato's library yet are added with what the app knows (title,
-artist, genre, BPM, key, length), and Serato reads the rest itself. Crates go under a "Cloud9Music" parent crate.
+artist, genre, BPM, key, length), and Serato reads the rest itself. The details of a song Serato already has stay as
+they are. Crates go under a "Cloud9Music" parent crate.
 """
 from __future__ import annotations
 
 import json
 import os
 import shutil
+import sqlite3
 import struct
 import subprocess
 import time
+from contextlib import closing
 from pathlib import Path
+
+import faults
+from libsync.engine import UNFINISHED, Engine, Settings, load_json
+from libsync.safety import SyncError, plain_error, running_dj_apps
+from libsync.serato_library import default_path
+from libsync.sources import ListSource
+from version import APP_VERSION
 
 DB_HEADER = "2.0/Serato Scratch LIVE Database"
 CRATE_HEADER = "1.0/Serato ScratchLive Crate"
@@ -25,6 +38,7 @@ COLUMNS = [("song", "250"), ("artist", "250"), ("bpm", "30"), ("key", "30"), ("a
            ("comment", "250")]
 PARENT = "Cloud9Music"
 MAIN = Path.home() / "Music" / "_Serato_"          # songs on this Mac (tests point this elsewhere)
+LIBRARY4 = default_path()                          # Serato DJ 4's own library (tests point this elsewhere)
 
 
 def tagged(path: str, before: os.stat_result) -> None:
@@ -78,8 +92,9 @@ def library_for(path: str) -> tuple[Path, str]:
 
 
 def _drive_away(path: str) -> bool:
-    parts = path.split("/")
-    return path.startswith("/Volumes/") and len(parts) > 3 and not os.path.isdir("/".join(parts[:3]))
+    p = os.path.realpath(path)                               # a song can be a link to a file on the drive
+    parts = p.split("/")
+    return p.startswith("/Volumes/") and len(parts) > 3 and not os.path.isdir("/".join(parts[:3]))
 
 
 def running() -> bool:
@@ -160,17 +175,137 @@ def crate_name(name: str) -> str:
     return f"{PARENT}%%{safe}"
 
 
+# ---------------------------------------------------------------- Serato DJ 4
+NOT_HERE = "the file isn't on this Mac or a connected drive"
+NOT_SENT = {"missing_file": NOT_HERE,
+            "external_volume": "it's on an external drive, and Cloud9Music can't send those to Serato DJ 4 yet",
+            "cloud_placeholder": "it's in the cloud: download it to this Mac, then send again",
+            "case_collision": "Serato DJ has another song whose path differs only in upper and lower case"}
+
+
+def _stamp() -> str:
+    return time.strftime("%Y-%m-%d %H.%M.%S") + f".{time.time_ns() % 10**9:09d}"   # two sends never share a backup
+
+
+def _title(song: dict) -> str:
+    return song.get("title") or os.path.basename(song.get("path") or "?")
+
+
+def _serato_closed() -> None:
+    """The engine's check before each write. A send never touches rekordbox, so rekordbox may stay open."""
+    apps = [a for a in running_dj_apps() if a.lower() != "rekordbox"]
+    if apps:
+        raise SyncError(f"Quit {' and '.join(apps)} first, then try again.")
+
+
+def _engine(data_dir: Path) -> Engine:
+    return Engine(data_dir / "sync", APP_VERSION, process_check=_serato_closed)
+
+
+def _skipped(songs: list[dict], warnings: list[dict]) -> list[dict]:
+    titles = {s.get("path") or f"missing:{n}": _title(s) for n, s in enumerate(songs)}
+    return [{"title": titles.get(w["track"]) or os.path.basename(w["track"]), "why": NOT_SENT[w["code"]]}
+            for w in warnings if w["code"] in NOT_SENT and "keeps its place" not in w["message"]]
+
+
+def _name_in_serato(name: str, plan: dict, job: Path) -> str:
+    """The crate that has this name already, spelled as in Serato DJ, which ignores upper and lower case."""
+    with closing(sqlite3.connect(f"{(job / 'before.sqlite').as_uri()}?mode=ro", uri=True)) as db:
+        found = db.execute("select name from container where parent_id=? and type=1 and name=? collate nocase "
+                           "order by name=? desc", (plan["state_after"]["root_id"], name, name)).fetchone()
+    return found[0] if found else name
+
+
+def _crate_note(name: str, crate: dict, plan: dict, job: Path) -> str:
+    """Why the songs are in another crate than the person may expect, or nothing."""
+    earlier = plan["state_before"].get("playlists", {}).get(crate["id"])
+    if earlier is not None and earlier != plan["state_after"]["playlists"][crate["id"]]:
+        return ("You changed or removed the crate from an earlier send in Serato DJ, so Cloud9Music left it alone and "
+                "made this new one.")
+    if crate["name"] != name:
+        taken = _name_in_serato(name, plan, job)
+        return f"Serato DJ already has a crate called “{taken}”, so this one has another name."
+    return ""
+
+
+def _said(e: Exception, cause: BaseException | None = None) -> str:
+    """What to show. The system's own error about the library names a file and no way out, so it gets a sentence."""
+    folder, error = Path(os.path.realpath(LIBRARY4)).parent, cause or e
+    if isinstance(error, OSError) and error.filename and Path(os.fsdecode(error.filename)).parent == folder:
+        plain = plain_error(error, folder)
+        if isinstance(plain, SyncError):
+            return str(plain)
+        faults.report(e)
+        return (f"Cloud9Music couldn't open or change your Serato library ({error.strerror}). Make sure you can read "
+                f"and write the files in {folder}, then try again.")
+    return str(e) if isinstance(e, SyncError) else faults.report(e)
+
+
+def _send_serato4(name: str, songs: list[dict], data_dir: Path) -> dict:
+    engine, ident, source, bdir = None, None, ListSource(name, songs), data_dir / "serato-backups" / _stamp()
+    source.has_details = False                               # the DJ's own corrections in Serato stay
+    try:
+        engine = _engine(data_dir)
+        review = engine.preview(Settings("", str(LIBRARY4)), None, source=source, tags=False, all_tracks=False)
+        ident, crate = review["id"], review["playlists"][0]
+        job = engine.state_dir / "jobs" / ident
+        plan = load_json(job / "internal.json")
+        label = f"{review['destination_folder']} › {crate['name']}"
+        skipped, note = _skipped(songs, review["warnings"]), _crate_note(source.label, crate, plan, job)
+        bdir.mkdir(parents=True)                             # before the write, so Undo can finish one that is cut off
+        _atomic(bdir / "manifest.json", json.dumps({"created": time.time(), "kind": "serato4", "id": ident,
+                                                    "crate": label}).encode())
+        written = "backup" in engine.apply(ident, tags=False)
+    except Exception as e:
+        unfinished = engine is not None and any(sync["id"] == ident for sync in engine.pending_recovery())
+        if not unfinished:
+            shutil.rmtree(bdir, ignore_errors=True)
+        said = _said(e) if unfinished else _said(e, e.__cause__)
+        raise SendError(said + (" You'll find Undo in the Sync tab."
+                                if unfinished or "was cut off before it finished" in said else "")) from e
+    if not written:
+        shutil.rmtree(bdir, ignore_errors=True)
+    return {"crate": label, "songs": crate["transferred"], "added": review["summary"]["tracks_added"],
+            "libraries": ["this Mac"], "missing": [s["title"] for s in skipped], "skipped": skipped,
+            "note": note, "backup": str(bdir) if written else None}
+
+
+def _undo_serato4(m: dict, bdir: Path, data_dir: Path) -> dict:
+    status = None
+    try:
+        engine = _engine(data_dir)
+        status = next((e["status"] for e in engine.history(limit=None) if e["id"] == m["id"]), None)
+        if status in ("complete", *UNFINISHED, "damaged"):
+            engine.restore(m["id"])
+    except SyncError as e:
+        if status == "damaged":                              # for good, and older sends must stay undoable
+            shutil.rmtree(bdir, ignore_errors=True)
+        raise SendError(str(e) + (" To keep what changed and undo the rest, use Undo in the Sync tab."
+                                  if e.can_keep else "")) from e
+    except Exception as e:
+        raise SendError(_said(e)) from e
+    shutil.rmtree(bdir, ignore_errors=True)
+    if status not in ("complete", *UNFINISHED):              # undone in the Sync tab, or too old to be kept there
+        raise SendError(f"There's nothing left to undo for “{m['crate']}”. Use Undo again for the send before it.")
+    return {"undone": m["crate"]}
+
+
 # ---------------------------------------------------------------- send and undo
 def send_crate(name: str, songs: list[dict], data_dir: Path) -> dict:
-    """songs: [{path, title, artist, genre, bpm, key, duration}]. One crate, written into each drive's library."""
+    """songs: [{path, title, artist, genre, bpm, key, duration}]. One crate, in Serato DJ 4's library if
+    there is one, else in each drive's older library."""
+    if not name.strip():
+        raise SendError("This set needs a name. Type one, then send it to Serato again.")
     if running():
         raise SendError("Serato DJ is open. Quit it first: it rewrites its library when it closes.")
+    if os.path.lexists(LIBRARY4):                            # a link to a drive that is away is still Serato DJ 4
+        return _send_serato4(name.strip(), songs, data_dir)
     groups: dict[Path, list[tuple[str, dict]]] = {}
     missing = []
     for s in songs:
         p = s.get("path")
         if not p or not os.path.isfile(p):
-            missing.append(s.get("title") or os.path.basename(p or "?"))
+            missing.append(_title(s))
             continue
         root, rel = library_for(p)
         groups.setdefault(root, []).append((rel, s))
@@ -179,11 +314,11 @@ def send_crate(name: str, songs: list[dict], data_dir: Path) -> dict:
     if not MAIN.exists():                                    # Serato makes it the first time it opens
         raise SendError("Serato DJ isn't set up on this Mac yet: open it once, then try again.")
     cname = crate_name(name)
-    stamp = time.strftime("%Y-%m-%d %H.%M.%S") + f".{time.time_ns() % 10**9:09d}"   # two sends never share a backup
-    bdir = data_dir / "serato-backups" / stamp
+    bdir = data_dir / "serato-backups" / _stamp()
     manifest = {"created": time.time(), "crate": cname, "files": [], "new_files": [], "new_dirs": []}
     report = {"crate": f"{PARENT} › {cname.split('%%', 1)[1]}", "songs": 0, "added": 0, "libraries": [],
-              "missing": missing, "backup": str(bdir)}
+              "missing": missing, "skipped": [{"title": t, "why": NOT_HERE} for t in missing], "note": "",
+              "backup": str(bdir)}
     bdir.mkdir(parents=True, exist_ok=True)
     plans = []                                               # build everything first, write after
     for root, items in groups.items():
@@ -241,13 +376,21 @@ def undo(data_dir: Path) -> dict:
     if not bdir:
         raise SendError("There's nothing to undo.")
     m = json.loads((bdir / "manifest.json").read_text())
+    if m.get("kind") == "serato4":
+        return _undo_serato4(m, bdir, data_dir)
     if m.get("kind") == "analysis":
-        failed, restored = _undo_analysis(m, data_dir)
+        failed, damaged, restored = _undo_analysis(m, data_dir)
         if failed:
             _atomic(bdir / "manifest.json", json.dumps({**m, "tags": failed}).encode())
-            raise SendError(f"Undo restored {restored} of {restored + len(failed)} files. It couldn't restore: "
-                            f"{', '.join(os.path.basename(p) for p in failed)}. Make them writable or connect "
-                            "their drive, then use Undo again.")
+            said = f"Undo restored {restored} of {restored + len(failed)} files."
+            blocked = [os.path.basename(p) for p in failed if p not in damaged]
+            if blocked:
+                said += (f" It couldn't restore: {', '.join(blocked)}. Make them writable or connect their drive, "
+                         "then use Undo again.")
+            if damaged:
+                said += (f" These files are damaged: {', '.join(os.path.basename(p) for p in damaged)}. Put a good "
+                         "copy in the same place or delete the damaged file, then use Undo again.")
+            raise SendError(said)
         shutil.rmtree(bdir, ignore_errors=True)
         return {"undone": m["crate"], "kind": "analysis"}
     for orig, saved in m["files"]:
@@ -257,7 +400,7 @@ def undo(data_dir: Path) -> dict:
     for d in m.get("new_dirs", []):
         shutil.rmtree(d, ignore_errors=True)                  # a library the send created on a drive
     shutil.rmtree(bdir, ignore_errors=True)
-    return {"undone": m["crate"]}
+    return {"undone": m["crate"].replace("%%", " › ")}
 
 
 # ---------------------------------------------------------------- reading your crates (Analyze & Prep source)
@@ -388,13 +531,11 @@ def send_analysis(items: list[dict], data_dir: Path, hot_cues: bool = True) -> d
     """Write each analyzed track's beat grid (locked), hot cues, loops, BPM and key into its file, for Serato.
     Your colour, cues, loops and Flips in Serato stay: the app's cues go on free pads only, and never within a bar
     of yours."""
-    import faults
     if running():
         raise SendError("Serato DJ is open. Quit it first: it rewrites cues in the files when it closes.")
     sent_f = data_dir / "sent-serato.json"
     ours = json.loads(sent_f.read_text()) if sent_f.exists() else {}      # path -> {m2: what we wrote, keep: yours}
-    stamp = time.strftime("%Y-%m-%d %H.%M.%S") + f".{time.time_ns() % 10**9:09d}"
-    bdir = data_dir / "serato-backups" / stamp
+    bdir = data_dir / "serato-backups" / _stamp()
     bdir.mkdir(parents=True, exist_ok=True)
     manifest = {"created": time.time(), "kind": "analysis", "crate": f"analysis of {len(items)} tracks",
                 "tags": {}, "sent_before": ours.copy()}
@@ -429,13 +570,13 @@ def send_analysis(items: list[dict], data_dir: Path, hot_cues: bool = True) -> d
     return report
 
 
-def _undo_analysis(m: dict, data_dir: Path) -> tuple[dict[str, dict], int]:
-    """Restore each file's tags: (manifest entries that couldn't be restored, files restored)."""
+def _undo_analysis(m: dict, data_dir: Path) -> tuple[dict[str, dict], list[str], int]:
+    """Restore each file's tags: (manifest entries that couldn't be restored, which of them are damaged, files
+    restored)."""
     import base64
-    import faults
     import mutagen
     from mutagen.id3 import GEOB, TBPM, TCON, TKEY
-    failed, restored = {}, 0
+    failed, damaged, restored = {}, [], 0
     for path, saved in m["tags"].items():
         try:
             before, f = os.stat(path), mutagen.File(path)
@@ -459,6 +600,8 @@ def _undo_analysis(m: dict, data_dir: Path) -> tuple[dict[str, dict], int]:
                 continue
             faults.report(e)
             failed[path] = saved
+            if not isinstance(e, OSError) and not isinstance(e.args[0] if e.args else None, OSError):
+                damaged.append(path)                         # mutagen wraps the system's error for a locked file
     sent_f, sent_before = data_dir / "sent-serato.json", m.get("sent_before") or {}
     ours = json.loads(sent_f.read_text()) if sent_f.exists() else {}
     for path in m["tags"].keys() - failed.keys():
@@ -467,4 +610,4 @@ def _undo_analysis(m: dict, data_dir: Path) -> tuple[dict[str, dict], int]:
         else:
             ours.pop(path, None)
     _atomic(sent_f, json.dumps(ours).encode())
-    return failed, restored
+    return failed, damaged, restored

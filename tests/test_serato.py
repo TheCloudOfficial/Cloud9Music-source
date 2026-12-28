@@ -33,7 +33,8 @@ class SendCrate(unittest.TestCase):
         (self.main / "database V2").write_bytes(serato._rec("vrsn", serato._txt(serato.DB_HEADER)) + known)
         self.before = (self.main / "database V2").read_bytes()
         self.data = self.tmp / "appdata"
-        patches = [mock.patch.object(serato, "MAIN", self.main), mock.patch.object(serato, "running", lambda: False)]
+        patches = [mock.patch.object(serato, "MAIN", self.main), mock.patch.object(serato, "running", lambda: False),
+                   mock.patch.object(serato, "LIBRARY4", self.tmp / "no Serato DJ 4")]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -284,6 +285,36 @@ class AnalysisKeepsAndSurvives(unittest.TestCase):
         serato.undo(self.data)
         self.assertEqual(self.frames(self.a), self.before)
         self.assertFalse(Path(rep["backup"]).exists())
+
+    def test_undo_keeps_the_backup_for_a_link_to_a_drive_that_is_not_connected(self):
+        rep = self.send(self.a)
+        self.a.unlink()
+        self.a.symlink_to(f"/Volumes/{self.tmp.name} not connected/a.wav")
+        with self.assertRaisesRegex(serato.SendError, "restored 0 of 1.*connect"):
+            serato.undo(self.data)
+        manifest = json.loads((Path(rep["backup"]) / "manifest.json").read_text())
+        self.assertEqual(list(manifest["tags"]), [str(self.a)])
+
+    def test_undo_gives_a_damaged_file_its_own_advice_and_a_way_past_it(self):
+        self.send(self.a)
+        self.send(self.a, self.b)
+        self.b.write_bytes(b"garbage" * 50)
+        with self.assertRaises(serato.SendError) as caught:
+            serato.undo(self.data)
+        self.assertRegex(str(caught.exception), "restored 1 of 2.*damaged: b.wav.*good copy.*delete.*Undo again")
+        self.assertNotIn("writable", str(caught.exception))
+        self.b.unlink()
+        serato.undo(self.data)
+        serato.undo(self.data)
+        self.assertEqual(self.frames(self.a), self.before)
+
+    def test_undo_tells_a_locked_file_from_a_damaged_one(self):
+        self.send(self.a, self.b)
+        self.b.write_bytes(b"garbage" * 50)
+        self.a.chmod(0)
+        self.addCleanup(self.a.chmod, 0o644)
+        with self.assertRaisesRegex(serato.SendError, r"restore: a\.wav\. Make .*damaged: b\.wav\. Put"):
+            serato.undo(self.data)
 
     def test_a_drive_is_away_only_when_its_volume_folder_is_missing(self):
         with mock.patch.object(serato.os.path, "isdir", lambda p: p == "/Volumes/Here"):

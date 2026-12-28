@@ -1006,7 +1006,7 @@ def api_preview_clip(name: str):
 def api_serato_crate():
     """A Serato DJ crate (under "Cloud9Music") from downloads {paths, name} or from the built set {uids, name}."""
     data = request.get_json(silent=True) or {}
-    name = str(data.get("name") or "").strip()[:120] or "Cloud9 crate"
+    name = str(data.get("name") or "").strip()[:120]
     if data.get("uids"):
         songs = [dict(last_sets[u], path=last_sets[u].get("found_path") or last_sets[u].get("path"))
                  for u in data["uids"] if u in last_sets]
