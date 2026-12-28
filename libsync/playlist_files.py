@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
 
 from .model import REKORDBOX_COLORS, Cue, Library, Playlist, Track, canonical_date
-from .safety import SyncError, cloud_only
+from .safety import SyncError, cloud_only, plain_error
 
 
 _MAX_BYTES = 32 * 1024 * 1024
@@ -355,7 +355,8 @@ def read_playlist_file(path: Path) -> Library:
                             else 'Playlist files are limited to 32 MiB.')
         return _xml(path, data) if xml else _m3u(path, data)
     except (OSError, ValueError, RuntimeError, ET.ParseError) as error:
-        raise SyncError(f'Playlist could not be read: {error}') from error
+        plain = plain_error(error, path)
+        raise (SyncError(f'Playlist could not be read: {error}') if plain is error else plain) from error
 
 
 def _root_tag(path, limit):

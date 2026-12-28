@@ -10,7 +10,7 @@ from datetime import datetime
 from functools import lru_cache
 from dateutil.relativedelta import relativedelta
 from .model import (MY_TAG_COUNT_LIMIT, MY_TAG_DEPTH_LIMIT, REKORDBOX_COLORS, Cue, Track, Playlist, Library,
-                    canonical_date, metadata_label, selected_branches, selected_tracks, with_song_counts)
+                    canonical_date, grid_problem, metadata_label, selected_branches, selected_tracks, with_song_counts)
 from .safety import SyncError, available, cloud_only, snapshot, file_stamp
 
 PALETTE = {1:0x3A59F6,5:0x6BB2F9,9:0x66DDFB,14:0x4EA192,18:0x51AE7B,22:0x6DDF46,
@@ -630,7 +630,7 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
                 if encoded: tr.grid=base64.b64encode(encoded).decode()
             except Exception as e:
                 if grid_present: tr.grid_state = 'unsupported'
-                lib.warn('grid_read',f'Grid preserved in Serato: {type(e).__name__}: {str(e)[:120]}',tr.id)
+                lib.warn('grid_read',grid_problem(f'Grid preserved in Serato: {type(e).__name__}: {str(e)[:120]}'),tr.id)
             if stamp!=file_stamp(tr.analysis_path): raise SyncError('Analysis changed during scan')
         if any(file_stamp(name)!=stamp for name,stamp in lib.analysis_fingerprints.items()):
             raise SyncError('Analysis changed during scan')

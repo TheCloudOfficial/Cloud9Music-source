@@ -14,7 +14,7 @@ from mutagen.wave import WAVE
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from libsync import tags as tags_module  # noqa: E402
+from libsync import safety, tags as tags_module  # noqa: E402
 from libsync.engine import Engine  # noqa: E402
 from libsync.model import Cue, Track  # noqa: E402
 from libsync.safety import SyncError  # noqa: E402
@@ -42,8 +42,8 @@ class EditCase(recovery.RecoveryCase):
         self.old_tags = [read_tags(song) for song in self.songs]
 
     def edit_once(self, moment, change):
-        """Run a change on the first song: while its copy is being tagged, or right after the copy took its place."""
-        song, real, calls = self.songs[0], tags_module.durable_replace, []
+        """Run a change on the first song: while its copy is tagged, or just before or after the swap."""
+        song, real, calls = self.songs[0], safety.swap_files, []
 
         def once():
             if not calls:
@@ -55,12 +55,14 @@ class EditCase(recovery.RecoveryCase):
                 once()
 
         def replace(source, target):
+            if moment == 'before the swap' and target == song:
+                once()
             real(source, target)
             if moment == 'after the swap' and target == song:
                 once()
 
         self.addCleanup(lambda: self.assertEqual(calls, [1]))
-        return self.engine(process_check), mock.patch.object(tags_module, 'durable_replace', replace)
+        return self.engine(process_check), mock.patch.object(safety, 'swap_files', replace)
 
     def assertEditKept(self):
         self.assertEqual([read_tags(song) for song in self.songs], [MINE, *self.old_tags[1:]])
@@ -84,18 +86,19 @@ class EditCase(recovery.RecoveryCase):
 
 
 class CueEdits(EditCase):
-    def test_one_made_while_the_copy_is_tagged_survives_the_rollback_and_the_undo(self):
+    def test_one_made_before_the_swap_survives_the_rollback_and_the_undo(self):
         for suffix in FORMATS:
-            with self.subTest(format=suffix):
-                self.fresh(suffix)
-                engine, patched = self.edit_once('while tagged', lambda song: write_tags(song, MINE))
-                ident = engine.preview(self.settings, None)['id']
-                with patched, self.assertRaises(SyncError) as caught:
-                    engine.apply(ident, tags=True)
-                self.assertNotIn('were put back', str(caught.exception))
-                self.assertListed(caught.exception.kept)
-                self.assertEditKept()
-                self.assertCanBeLeft(ident)
+            for moment in ('while tagged', 'before the swap'):
+                with self.subTest(format=suffix, moment=moment):
+                    self.fresh(suffix)
+                    engine, patched = self.edit_once(moment, lambda song: write_tags(song, MINE))
+                    ident = engine.preview(self.settings, None)['id']
+                    with patched, self.assertRaises(SyncError) as caught:
+                        engine.apply(ident, tags=True)
+                    self.assertNotIn('were put back', str(caught.exception))
+                    self.assertListed(caught.exception.kept)
+                    self.assertEditKept()
+                    self.assertCanBeLeft(ident)
 
     def test_one_made_after_the_swap_survives_an_undo(self):
         for suffix in FORMATS:
@@ -122,7 +125,7 @@ class CueEdits(EditCase):
 
     def test_one_made_during_an_undo_survives_it(self):
         for suffix in FORMATS:
-            for moment in ('while tagged', 'after the swap'):
+            for moment in ('while tagged', 'before the swap', 'after the swap'):
                 with self.subTest(format=suffix, moment=moment):
                     self.fresh(suffix)
                     ident = self.sync(self.engine())['id']
@@ -130,6 +133,84 @@ class CueEdits(EditCase):
                     with patched:
                         engine.restore(ident, keep_changes=True)
                     self.assertEditKept()
+
+
+class LibraryEdits(EditCase):
+    """Another program writes to the Serato library in the instant before or after the new one takes its place."""
+    def at_the_swap(self, moment, change):
+        real, calls = safety.swap_files, []
+
+        def once():
+            if not calls:
+                calls.append(1)
+                change()
+
+        def replace(source, target):
+            if target == self.root and moment == 'before':
+                once()
+            real(source, target)
+            if target == self.root and moment == 'after':
+                once()
+
+        self.addCleanup(lambda: self.assertEqual(calls, [1]))
+        return mock.patch.object(safety, 'swap_files', replace)
+
+    def edit(self):
+        self.serato('update space set revision=99')
+        self.edited = self.root.read_bytes()
+
+    def assertLibraryKept(self):
+        self.assertEqual(self.root.read_bytes(), self.edited)
+        self.assertEqual([path.name for path in self.root.parent.iterdir()], ['root.sqlite'])
+
+    def assertLibraryCanBeLeft(self, ident):
+        engine = self.engine()
+        with self.assertRaisesRegex(SyncError, 'would lose those newer edits') as caught:
+            engine.restore(ident)
+        self.assertEqual([entry['kind'] for entry in caught.exception.kept], ['library'])
+        self.assertEqual(engine.restore(ident, keep_changes=True)['status'], 'partly_restored')
+        self.assertLibraryKept()
+        self.assertEqual([read_tags(song) for song in self.songs], self.old_tags)
+        self.assertEqual(engine.pending_recovery(), [])
+
+    def test_one_made_after_the_swap_survives_the_rollback_and_the_undo(self):
+        self.fresh()
+        ident = self.engine().preview(self.settings, None)['id']
+        with self.at_the_swap('after', self.edit), self.assertRaises(SyncError) as caught:
+            self.engine().apply(ident, tags=True)
+        self.assertNotIn('were put back', str(caught.exception))
+        self.assertLibraryKept()
+        self.assertLibraryCanBeLeft(ident)
+
+    def test_one_made_just_before_the_swap_stops_the_sync(self):
+        self.fresh()
+        ident = self.engine().preview(self.settings, None)['id']
+        with self.at_the_swap('before', self.edit), self.assertRaisesRegex(SyncError, 'library changed while'):
+            self.engine().apply(ident, tags=True)
+        self.assertLibraryKept()
+        self.assertEqual([read_tags(song) for song in self.songs], self.old_tags)
+        self.assertEqual(self.engine().pending_recovery(), [])
+
+    def test_one_made_during_an_undo_survives_it(self):
+        for moment in ('before', 'after'):
+            with self.subTest(moment=moment):
+                self.fresh()
+                ident = self.sync(self.engine())['id']
+                with self.at_the_swap(moment, self.edit), self.assertRaises(SyncError):
+                    self.engine().restore(ident)
+                self.assertLibraryKept()
+                self.assertLibraryCanBeLeft(ident)
+
+    def test_a_program_that_starts_writing_just_before_the_swap_keeps_its_library(self):
+        self.fresh()
+        ident = self.engine().preview(self.settings, None)['id']
+        unsaved = Path(f'{self.root}-journal')
+        with self.at_the_swap('before', lambda: unsaved.write_bytes(b'unsaved')):
+            with self.assertRaisesRegex(SyncError, 'library changed while'):
+                self.engine().apply(ident, tags=True)
+        self.assertEqual((self.root.read_bytes(), unsaved.read_bytes()), (self.before, b'unsaved'))
+        self.assertEqual([read_tags(song) for song in self.songs], self.old_tags)
+        self.assertEqual(self.engine().pending_recovery(), [])
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'locks are set with the macOS tools')

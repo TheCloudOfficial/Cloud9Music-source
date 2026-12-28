@@ -20,10 +20,11 @@ from .m3u_export import write_playlists
 from .model import (Library, name_losses, summarize_losses, track_display_name, validate_selection,
                     with_song_counts)
 from .rekordbox_library import playlist_catalog, read_library
-from .safety import (CratesChanged, OperationCancelled, OperationLock, SyncError, acquire_media_batch, atomic_json,
-                     cloud_only, destination_lock, digest, discard_copy, durable_mkdir, durable_replace, file_stamp,
-                     fingerprint, fsync_file, keepable, locked_media_file, plain_error, require_apps_closed,
-                     require_no_journals, same_file, snapshot, stat_stamp)
+from .safety import (CratesChanged, LibraryChanged, OperationCancelled, OperationLock, SyncError, acquire_media_batch,
+                     atomic_json, cloud_only, destination_lock, digest, discard_copy, durable_mkdir, durable_replace,
+                     file_stamp, fingerprint, fsync_file, has_journals, keepable, locked_media_file, plain_error,
+                     replace_unchanged, require_apps_closed, require_no_journals, same_data, same_file, snapshot,
+                     stat_stamp)
 from .serato_export import asset_display_name, crate_catalog, make_export, read_crates
 from .serato_library import (check_integrity, complete_ownership, finalize_grid_assets, stage_library, unchanged_crates,
                              validate, validate_ownership)
@@ -46,6 +47,8 @@ SERATO_CHANGED = f'Your Serato library changed since the review. {CHECK_AGAIN}'
 NEWER_EDITS = ("Your Serato library changed after this sync, and Undo would lose those newer edits, so it wasn't "
                'changed. Undo newer syncs first, if there are any. Or keep your library as it is and put back only '
                'the songs.')
+UNSAVED = "Serato DJ hasn't finished saving its library. Open Serato DJ, quit it, then use Undo again."
+CHANGED_DURING_UNDO = 'Your Serato library changed during Undo. Use Undo again.'
 NO_SONGS = "None of these songs are on this Mac, so there's nothing to sync."
 UNDO_DAMAGED = 'What Undo needs for this is damaged, so nothing was written to it: {}.'
 RECORD_LOST = ("Cloud9Music's record of this song is missing, so it wasn't put back: {}. It may still have the cues "
@@ -128,11 +131,6 @@ def visible_stamp(path):
         return file_stamp(path)
     except PermissionError:
         return None
-
-
-def same_data(saved, now):
-    """Whether only a file's details can differ: its lock, its permissions or its Finder tags."""
-    return bool(saved and now) and all(saved[key] == now[key] for key in ('inode', 'size', 'mtime'))
 
 
 def unchanged_stamp(path, stamp, tags):
@@ -229,6 +227,16 @@ def finish_with_undo(message):
     return f'{message} Then use Undo to finish.'
 
 
+def left_by_sync(record):
+    """Whether a song is still the file that this sync or its Undo put there.
+
+    The size and date tell. Tags can't: a new recording and the old song may both have none.
+    """
+    now = visible_stamp(record['path'])
+    return bool(now) and any(now['size'] == left['size'] and now['mtime'] == left['mtime']
+                             for left in record.get('left', ()))
+
+
 def record_copy(job, record):
     """The temporary copy of one song. Its fixed name lets a later Undo remove one left by a crash."""
     return song_copy(Path(record['path']).resolve(), f"{job.name}-{record['index']:07d}")
@@ -266,6 +274,15 @@ class Engine:
         except Exception:
             # The song is written either way, and the rest of the work must go on.
             pass
+
+    def _tell_left(self, record, before):
+        if left_by_sync(record):
+            self._tell_written(record['path'], before)
+
+    def _save_copy_stamp(self, job, record, path):
+        """Save what the song will look like before it is replaced, so a crash can't leave that unknown."""
+        record.setdefault('left', []).append(file_stamp(record_copy(job, record)))
+        atomic_json(path, record)
 
     def catalog(self, settings: Settings, source) -> list[dict]:
         with self._exclusive():
@@ -362,6 +379,12 @@ class Engine:
             changes['warnings'] = [w for w in changes['warnings'] if w['code'] != 'removed_playlist']
         if ownership_damaged:
             changes['warnings'].append(OWNERSHIP_DAMAGED)
+        database_changed = any(changes[key] for key in ('tracks_added', 'tracks_updated', 'crates_added',
+                                                        'crates_updated', 'memberships_changed'))
+        if database_changed or any(entry['grid_changed'] for entry in review.updates):
+            if problem := library_problem(serato):
+                changes['warnings'].append({'code': 'library_locked', 'track': None,
+                                            'message': f'{problem}, then check the changes again.'})
         stale = (fingerprint(serato) != target_fingerprint
                  or origin is not None and fingerprint(origin) != library.source_fingerprint)
         report = self._report(job, settings, source, selected, all_tracks, destination_mode, staged, changes, review,
@@ -375,8 +398,7 @@ class Engine:
             'settings': asdict(settings), 'source_path': str(origin) if origin else None,
             'source_fingerprint': library.source_fingerprint, 'target_fingerprint': target_fingerprint,
             'analysis_fingerprints': library.analysis_fingerprints, 'media': review.media,
-            'database_changed': any(changes[key] for key in ('tracks_added', 'tracks_updated', 'crates_added',
-                                                            'crates_updated', 'memberships_changed')),
+            'database_changed': database_changed,
             'ownership_key': ownership_key, 'state_before': state_before, 'state_after': state_after,
             'manifest_stamp': file_stamp(self._ownership_file), 'created': report['created'],
             'staged_hash': digest(job / 'staged.sqlite'), 'backup_hash': digest(job / 'before.sqlite'),
@@ -552,7 +574,11 @@ class Engine:
                 with self._reserved(serato, updates):
                     if replaces_library or visible_stamp(serato) is None:
                         require_replaceable(serato)
-                    self._validate_review(job, internal)
+                    try:
+                        self._validate_review(job, internal)
+                    except PermissionError:
+                        require_replaceable(serato)
+                        raise
                     if not (internal['database_changed'] or updates
                             or internal['state_before'] != internal['state_after']):
                         self.status = {**result, 'message': 'Nothing has changed since the last sync.' + left_alone}
@@ -633,12 +659,18 @@ class Engine:
                 atomic_json(job / 'journal.json', journal)
                 try:
                     self._install_database(staged, serato, internal['target_fingerprint'])
+                except LibraryChanged:
+                    # It never took the new library, so putting the sync back leaves it alone.
+                    journal['database_started'] = False
+                    atomic_json(job / 'journal.json', journal)
+                    require_replaceable(serato)
+                    raise
                 except (OSError, SyncError):
                     require_replaceable(serato)
                     raise
-                journal.update(database_installed=True, database_hash=digest(serato))
+                journal['database_installed'] = True
                 atomic_json(job / 'journal.json', journal)
-                if journal['database_hash'] != install_hash:
+                if digest(serato) != install_hash:
                     raise SyncError("The new Serato library didn't match what was prepared.")
         self._check_cancel()
         if internal['state_before'] != internal['state_after']:
@@ -661,9 +693,14 @@ class Engine:
                 record = {'index': index, 'path': path, 'status': 'writing', 'before': stamp}
                 record_path = job / 'tag-journal' / f'{index:07d}.json'
                 atomic_json(record_path, record)
+
+                def before_replace():
+                    self.process_check()
+                    self._save_copy_stamp(job, record, record_path)
+
                 try:
-                    write_tags(path, new, stamp, copy=record_copy(job, record), before_replace=self.process_check)
-                    self._tell_written(path, stamp)
+                    write_tags(path, new, stamp, copy=record_copy(job, record), before_replace=before_replace)
+                    self._tell_left(record, stamp)
                     record['status'] = 'written'
                 finally:
                     record['after'] = file_stamp(path)
@@ -684,9 +721,9 @@ class Engine:
             temp.chmod(destination.stat().st_mode & 0o777)
             fsync_file(temp)
             require_no_journals(destination)
-            if fingerprint(destination) != expected:
-                raise SyncError('Your Serato library changed while the new one was being put in place.')
-            durable_replace(temp, destination)
+            if fingerprint(destination) != expected or not replace_unchanged(
+                    temp, destination, expected[''], lambda: not has_journals(destination)):
+                raise LibraryChanged('Your Serato library changed while the new one was being put in place.')
             fsync_file(destination)
         except OSError as error:
             plain = plain_error(error, destination)
@@ -818,7 +855,7 @@ class Engine:
             library_now = attempt('library', serato, self._database_state, journal, internal, backup_usable)
             refuse_unless_kept()
             if library_now and library_now != library:
-                raise SyncError('Your Serato library changed during Undo. Use Undo again.')
+                raise SyncError(CHANGED_DURING_UNDO)
             library = library_now
         if library:
             database_now, already_restored = library
@@ -847,6 +884,8 @@ class Engine:
         except (OSError, SyncError) as error:
             if problem := cannot_replace(serato):
                 raise problem from error
+            if isinstance(error, LibraryChanged):
+                raise SyncError(CHANGED_DURING_UNDO) from error
             raise
         if digest(serato) != internal['backup_hash']:
             raise SyncError("The Serato library that was put back didn't match the backup. Use Undo again.")
@@ -918,7 +957,8 @@ class Engine:
         current = fingerprint(serato)
         if current[''] is None:
             raise missing_file(serato) if backup_usable else keepable(UNDO_DAMAGED.format(serato))
-        require_no_journals(serato)
+        if has_journals(serato):
+            raise cannot_replace(serato) or keepable(UNSAVED)
         if internal and same_file(internal['target_fingerprint'][''], current['']):
             return current, True
         held = digest(serato)
@@ -927,7 +967,7 @@ class Engine:
         if not backup_usable:
             raise keepable(UNDO_DAMAGED.format(serato))
         # The same bytes in a newer file are what undoing a later sync leaves behind.
-        if held not in (journal['install_hash'], journal.get('database_hash')):
+        if held != journal['install_hash']:
             raise keepable(NEWER_EDITS)
         if problem := cannot_replace(serato):
             raise problem
@@ -1005,7 +1045,7 @@ class Engine:
             if held not in (old, new):
                 raise problem if problem and held is None else changed_after_sync(song)
             for earlier in (entry['stamp'], record.get('after')):
-                self._tell_written(record['path'], earlier)
+                self._tell_left(record, earlier)
             if held == new:
                 if problem:
                     raise problem
@@ -1026,6 +1066,7 @@ class Engine:
         def before_replace():
             check_cancel()
             self.process_check()
+            self._save_copy_stamp(job, record, path)
 
         with locked_media_file(song):
             stamp = unchanged_stamp(song, record['after'], new)
@@ -1044,6 +1085,7 @@ class Engine:
             try:
                 restore_tags(song, old, stamp, copy=record_copy(job, record), before_replace=before_replace)
             except Exception as error:
+                self._tell_left(record, stamp)
                 problem, held = cannot_write(song), held_tags(song)
                 # write_tags notices a changed song before it replaces anything.
                 untouched = held not in (None, old) or same_data(stamp, visible_stamp(song))
@@ -1057,7 +1099,7 @@ class Engine:
                 if problem or isinstance(error, SongChanged):
                     raise changed_after_sync(song) from error
                 raise
-            self._tell_written(record['path'], stamp)
+            self._tell_left(record, stamp)
             if not journal.get('restore_started'):
                 journal['restore_started'] = True
                 atomic_json(job / 'journal.json', journal)
@@ -1303,6 +1345,11 @@ class Engine:
         try:
             self.stop_requested.clear()
             yield
+        except PermissionError as error:
+            plain = plain_error(error, self.state_dir)
+            if self.status['message'] == str(error):
+                self.status = {**self.status, 'message': str(plain)}
+            raise plain from error
         finally:
             self.lock.release()
 

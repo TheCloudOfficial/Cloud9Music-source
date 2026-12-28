@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 
-from .model import Library, canonical_date, effective_color_rgb
+from .model import Library, canonical_date, effective_color_rgb, grid_problem
 from .safety import SyncError, cloud_only, file_stamp
 from .serato_export import CLOUD_MESSAGE, append_grid, clean, field_attributes
 from .tags import SUPPORTED, beatgrid
@@ -84,7 +84,7 @@ def make_library_export(library: Library, folder_date: str, check_cancel, *, app
                 append_grid(scratch, payload)
                 entry.extend(scratch)
             except (SyncError, ValueError, TypeError, struct.error) as exc:
-                warn('grid_read', f'{path.name}: {exc}', ident)
+                warn('grid_read', grid_problem(f'{path.name}: {exc}'), ident)
         used_slots = set()
         for cue in track.cues:
             try:

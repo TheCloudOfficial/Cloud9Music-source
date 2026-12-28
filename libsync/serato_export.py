@@ -7,8 +7,8 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 
-from .model import (REKORDBOX_COLORS, Library, Playlist, Track, nearest_rekordbox_color, selected_branches,
-                    selected_tracks, serato_color_rgb, serato_date, with_song_counts)
+from .model import (REKORDBOX_COLORS, Library, Playlist, Track, grid_problem, nearest_rekordbox_color,
+                    selected_branches, selected_tracks, serato_color_rgb, serato_date, with_song_counts)
 from .safety import SyncError, cloud_only, file_stamp
 from .serato_library import check_integrity, track_path, validate
 from .tags import SUPPORTED, decode_markers, read_tags
@@ -295,7 +295,8 @@ def make_export(snapshot_path, sync_date, managed_ids, check_cancel, selected=No
             try:
                 issues = translate(scratch, data)
             except (SyncError, ValueError, struct.error) as error:
-                warning(code, f'{path.name}: {error}', ident, path)
+                message = f'{path.name}: {error}'
+                warning(code, grid_problem(message) if code == 'grid_read' else message, ident, path)
             else:
                 for issue in issues or ():
                     warning(code, f'{path.name}: {issue}', ident, path)

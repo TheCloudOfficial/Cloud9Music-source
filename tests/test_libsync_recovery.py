@@ -7,11 +7,12 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -20,6 +21,7 @@ from mutagen.wave import WAVE
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import synctab  # noqa: E402
 from libsync import engine as module, safety, tags as tags_module  # noqa: E402
 from libsync.engine import Engine  # noqa: E402
 from libsync.model import Cue, Track  # noqa: E402
@@ -27,7 +29,7 @@ from libsync.safety import SyncError, atomic_json, destination_lock  # noqa: E40
 from libsync.sources import ListSource  # noqa: E402
 from libsync.tags import beatgrid, build_tags, read_tags, write_tags  # noqa: E402
 from tests.libsync_helpers import (FOLDER_BARRIERS, SyncCase, audio_hash, barrier, make_audio,  # noqa: E402
-                                   needs_ffmpeg, pcm)
+                                   make_wav, needs_ffmpeg, pcm)
 
 BEATS = [(.25 + index / 2, index % 4 + 1, 120.) for index in range(8)] + [
     (4.25 + index * .6, index % 4 + 1, 100.) for index in range(8)]
@@ -36,12 +38,12 @@ BEATS = [(.25 + index / 2, index % 4 + 1, 120.) for index in range(8)] + [
 CRASH = '''
 import json, os, sys
 from pathlib import Path
-from libsync import engine as module, tags
+from libsync import engine as module, safety
 from libsync.engine import Engine
 state, ident, stage, action = sys.argv[1:]
 engine = Engine(Path(state), '1.2.3', process_check=lambda: None)
 real_write, real_json, real_install = module.write_tags, module.atomic_json, engine._install_database
-real_replace = tags.durable_replace
+real_replace = safety.swap_files
 calls = []
 
 
@@ -80,7 +82,7 @@ def replace(source, target):
 
 
 module.write_tags, module.atomic_json, engine._install_database = write, save, install
-tags.durable_replace = replace
+safety.swap_files = replace
 if action == 'apply':
     engine.apply(ident, tags=True)
 else:
@@ -254,13 +256,13 @@ class Undo(RecoveryCase):
     def test_a_stopped_undo_can_be_finished(self):
         engine = self.engine()
         report = self.sync(engine)
-        real = tags_module.durable_replace
+        real = safety.swap_files
 
         def stop(source, target):
             real(source, target)
             engine.request_stop()
 
-        with mock.patch.object(tags_module, 'durable_replace', stop):
+        with mock.patch.object(safety, 'swap_files', stop):
             self.assertEqual(engine.restore(report['id'])['status'], 'cancelled')
         self.assertEqual(len(engine.pending_recovery()), 1)
         engine.restore(report['id'])
@@ -540,6 +542,53 @@ class CutOff(RecoveryCase):
                     self.assertEqual(sidecar.read_bytes(), b'unsaved')
                     self.assertEqual(len(engine.pending_recovery()), 1)
 
+    def leave_unsaved_edit(self):
+        """What Serato DJ leaves when it is killed: an edit that is only in the -wal file."""
+        files = [Path(f'{self.root}{suffix}') for suffix in ('', '-wal', '-shm')]
+        with closing(sqlite3.connect(self.root)) as db:
+            db.execute('pragma journal_mode=wal')
+            db.execute('pragma wal_autocheckpoint=0')
+            db.execute('update space set revision=99')
+            db.commit()
+            held = [path.read_bytes() for path in files]
+        for path, data in zip(files, held):
+            path.write_bytes(data)
+        return dict(zip(files, held))
+
+    def test_an_unsaved_edit_can_be_left_with_the_library(self):
+        for finished in (True, False):
+            with self.subTest(finished=finished):
+                self.tearDown()
+                self.setUp()
+                engine = self.engine()
+                if finished:
+                    ident = self.sync(engine)['id']
+                else:
+                    ident = engine.preview(self.settings, None)['id']
+                    self.crash(ident, 'before close')
+                held = self.leave_unsaved_edit()
+                with self.assertRaises(SyncError) as caught:
+                    engine.restore(ident)
+                self.assertEqual(str(caught.exception), "Serato DJ hasn't finished saving its library. "
+                                 'Open Serato DJ, quit it, then use Undo again.')
+                self.assertTrue(caught.exception.can_keep)
+                self.assertEqual([entry['kind'] for entry in caught.exception.kept], ['library'])
+                result = engine.restore(ident, keep_changes=True)
+                self.assertEqual(result['status'], 'partly_restored')
+                self.assertEqual({path: path.read_bytes() for path in held}, held)
+                self.assertEqual((self.contents(), engine.pending_recovery()), (self.old, []))
+                self.assertEqual(self.serato('select revision from space'), [(99,)])
+
+    def test_a_locked_library_with_unsaved_changes_names_the_lock_first(self):
+        ident = self.sync(self.engine())['id']
+        held = self.leave_unsaved_edit()
+        with barrier(self.root, ['chflags', 'uchg']):
+            with self.assertRaisesRegex(SyncError, 'Your Serato library is locked') as caught:
+                self.engine().restore(ident)
+            self.assertNotIn('Open Serato DJ', str(caught.exception))
+            self.engine().restore(ident, keep_changes=True)
+        self.assertEqual({path: path.read_bytes() for path in held}, held)
+
     def test_a_song_edited_after_a_crash_is_never_overwritten(self):
         report = self.engine().preview(self.settings, None)
         self.crash(report['id'], 'replaced')
@@ -627,6 +676,74 @@ class SongWritten(RecoveryCase):
                 self.engine().restore(report['id'])
                 self.assertFollowed(0, 1)
                 self.assertPutBack()
+
+    def replace_song(self, index):
+        """Another recording takes a song's place. Like many new files, it has no Serato tags."""
+        new = make_wav(self.tmp / 'new.wav', b'\x07\x00' * 9000)
+        os.replace(new, self.songs[index])
+
+    def told_of(self, index):
+        return [call for call in self.calls if call[0] == str(self.songs[index])]
+
+    def test_another_recording_is_never_told_after_undo(self):
+        engine = self.engine()
+        ident = self.sync(engine)['id']
+        self.replace_song(1)
+        self.calls.clear()
+        engine.restore(ident)
+        self.assertEqual(self.told_of(1), [])
+        self.assertNotEqual(self.told_of(0), [])
+
+    def test_another_recording_is_never_told_after_a_crash(self):
+        for start_app in (False, True):
+            for replaced in (False, True):
+                with self.subTest(start_app=start_app, replaced=replaced):
+                    self.tearDown()
+                    self.setUp()
+                    ident = self.sync(self.engine())['id']
+                    self.crash(ident, 'undo replaced', 'restore')
+                    if replaced:
+                        self.replace_song(1)
+                    self.calls.clear()
+                    if start_app:
+                        with mock.patch.object(synctab, 'tagged', lambda path, _: self.calls.append((path,))):
+                            synctab._tell_cut_off(self.engine())
+                    else:
+                        self.engine().restore(ident)
+                    self.assertEqual(self.told_of(1) == [], replaced)
+
+    def test_another_recording_that_comes_right_after_the_swap_is_never_told(self):
+        real = safety.swap_files
+
+        def swap(source, target):
+            real(source, target)
+            if target == self.songs[1]:
+                self.replace_song(1)
+
+        engine = self.engine()
+        with mock.patch.object(safety, 'swap_files', swap):
+            ident = self.sync(engine)['id']
+        engine.restore(ident)
+        self.assertEqual(self.told_of(1), [])
+
+    def test_a_song_whose_put_back_fails_after_it_was_replaced_is_told(self):
+        real, calls = safety.fsync_dir, []
+
+        def fail(folder):
+            if folder == self.songs[0].parent and not calls:
+                calls.append(1)
+                raise OSError(errno.EIO, 'Input/output error')
+            real(folder)
+
+        engine = self.engine()
+        ident = self.sync(engine)['id']
+        with mock.patch.object(safety, 'fsync_dir', fail), self.assertRaises(OSError):
+            engine.restore(ident)
+        self.assertEqual(calls, [1])
+        self.assertFollowed(0, 1)
+        engine.restore(ident)
+        self.assertFollowed(0, 1)
+        self.assertPutBack()
 
     def test_an_error_in_it_stops_nothing(self):
         def fail(*args):
@@ -1014,7 +1131,7 @@ class Drives(RecoveryCase):
                 engine.apply(report['id'], tags=True)
         self.assertPutBack()
         report = self.sync(engine)
-        for target in ((tags_module, 'clone_file'), (module, 'durable_replace')):
+        for target in ((tags_module, 'clone_file'), (module, 'replace_unchanged')):
             with self.subTest(target=target[1]), mock.patch.object(*target, side_effect=full):
                 with self.assertRaisesRegex(SyncError, "^This Mac's disk is full. Free some space on it"):
                     engine.restore(report['id'])
@@ -1334,13 +1451,14 @@ class OtherApps(RecoveryCase):
 
     def mark_the_other_song(self):
         """Mark one song each time the other one is replaced."""
-        real = tags_module.durable_replace
+        real = safety.swap_files
 
         def replace(source, target):
             real(source, target)
-            self.mark(self.songs[1 - self.songs.index(target)])
+            if target in self.songs:
+                self.mark(self.songs[1 - self.songs.index(target)])
 
-        return mock.patch.object(tags_module, 'durable_replace', replace)
+        return mock.patch.object(safety, 'swap_files', replace)
 
     def at_final_check(self, change):
         real = module.require_same_songs

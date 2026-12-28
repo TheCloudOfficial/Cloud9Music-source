@@ -2,7 +2,9 @@
 
 Run: .venv/bin/python -m unittest tests.test_libsync_safety
 """
+import errno
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -121,6 +123,54 @@ class Snapshots(Temp):
         safety.durable_replace(staged, target)
         self.assertEqual(target.read_bytes(), b'new')
         self.assertEqual([p.name for p in target.parent.iterdir()], ['journal.json'])
+
+
+class Replacing(Temp):
+    def setUp(self):
+        super().setUp()
+        self.new, self.song = self.tmp / 'new', self.tmp / 'song'
+        self.new.write_bytes(b'new')
+        self.song.write_bytes(b'old song')
+        self.expected = safety.file_stamp(self.song)
+
+    def replace(self, just_before=lambda: None):
+        real, calls = safety.swap_files, []
+
+        def swap(*paths):
+            if not calls:
+                calls.append(1)
+                just_before()
+            real(*paths)
+
+        with mock.patch.object(safety, 'swap_files', swap):
+            return safety.replace_unchanged(self.new, self.song, self.expected)
+
+    def test_an_unchanged_file_is_replaced(self):
+        self.assertTrue(self.replace())
+        self.assertEqual(self.song.read_bytes(), b'new')
+
+    def test_a_file_changed_at_the_last_instant_stays(self):
+        for change in (lambda: self.song.write_bytes(b'mine'), lambda: self.saved_over(b'mine')):
+            with self.subTest():
+                self.setUp()
+                self.assertFalse(self.replace(change))
+                self.assertEqual((self.song.read_bytes(), self.new.read_bytes()), (b'mine', b'new'))
+
+    def saved_over(self, data):
+        (self.tmp / 'saved').write_bytes(data)
+        os.replace(self.tmp / 'saved', self.song)
+
+    def test_a_file_removed_at_the_last_instant_stays_away(self):
+        self.assertFalse(self.replace(self.song.unlink))
+        self.assertFalse(self.song.exists())
+
+    def test_a_disk_that_cannot_swap_still_replaces(self):
+        with mock.patch.object(safety.ctypes, 'CDLL') as system, \
+                mock.patch.object(safety.ctypes, 'get_errno', return_value=errno.ENOTSUP):
+            system.return_value.renamex_np.return_value = -1
+            self.assertTrue(self.replace())
+        system.return_value.renamex_np.assert_called_once()
+        self.assertEqual((self.song.read_bytes(), self.new.exists()), (b'new', False))
 
 
 class CloudFiles(Temp):

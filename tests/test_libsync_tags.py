@@ -200,7 +200,7 @@ class Files(Temp):
     def test_a_failed_write_leaves_the_song_and_no_copy(self):
         path = make_wav(self.tmp / 'song.wav')
         before = file_stamp(path)
-        for name in ('clone_file', '_write_tags', 'durable_replace'):
+        for name in ('clone_file', '_write_tags', 'replace_unchanged'):
             with self.subTest(step=name), mock.patch.object(module, name, side_effect=OSError('failed')):
                 with self.assertRaises(OSError):
                     write_tags(path, {'Serato BeatGrid': b'grid'})

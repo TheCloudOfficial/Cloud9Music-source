@@ -3,6 +3,7 @@
 Run: .venv/bin/python -m unittest tests.test_libsync_unwritable_library
 """
 import contextlib
+import errno
 import sys
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 from libsync import engine as module  # noqa: E402
 from libsync.engine import INSTALL_COPY, Engine  # noqa: E402
 from libsync.safety import SyncError  # noqa: E402
+from libsync.sources import FileSource  # noqa: E402
 from tests.libsync_helpers import barrier  # noqa: E402
 from tests import test_libsync_recovery as recovery  # noqa: E402
 
@@ -169,6 +171,40 @@ class SyncToOne(LibraryCase):
                     self.engine().preview(self.settings, None)
                 self.assertExplained(str(caught.exception), reason, 'check the changes again')
 
+    def warned(self, report):
+        return [warning['message'] for warning in report['warnings'] if warning['code'] == 'library_locked']
+
+    def test_a_review_warns_that_it_cannot_be_written(self):
+        for name, (what, command, reason) in self.BARRIERS.items():
+            # Nothing can be reviewed when the library can't be read.
+            if command[-1] == '000':
+                continue
+            with self.subTest(barrier=name), barrier(self.path(what), command):
+                message, = self.warned(self.engine().preview(self.settings, None))
+                self.assertExplained(message, reason, 'check the changes again')
+
+    def test_a_review_that_leaves_the_library_alone_does_not_warn(self):
+        engine = self.engine()
+        self.assertEqual(self.warned(engine.preview(self.settings, None)), [])
+        self.sync(engine)
+        self.sync(engine)
+        self.rekordbox("update djmdCue set InMsec=5000 where ContentID='2'")
+        with barrier(self.root, ['chflags', 'uchg']):
+            self.assertEqual(self.warned(engine.preview(self.settings, None)), [])
+
+    def test_a_folder_that_is_closed_while_the_review_is_checked(self):
+        engine, real = self.engine(), Engine._validate_review
+        ident = engine.preview(self.settings, None)['id']
+        with contextlib.ExitStack() as stack:
+            def close(*args):
+                stack.enter_context(barrier(self.root.parent, ['chmod', '000']))
+                real(*args)
+
+            with mock.patch.object(Engine, '_validate_review', close), self.assertRaises(SyncError) as caught:
+                engine.apply(ident, tags=True)
+        self.assertExplained(str(caught.exception), "isn't allowed", 'check the changes again')
+        self.assertPutBack()
+
     def test_one_that_was_locked_before_the_review_is_refused_too(self):
         engine = self.engine()
         with barrier(self.root, ['chflags', 'uchg']):
@@ -246,6 +282,45 @@ class SyncToOne(LibraryCase):
                     self.assertListed(engine.restore(ident, keep_changes=True)['kept'], reason)
                     self.assertEqual(engine.pending_recovery(), [])
                 self.assertPutBackLater(ident)
+
+
+class Unreadable(LibraryCase):
+    def test_reading_one_says_what_to_do(self):
+        playlist = self.tmp / 'files' / 'set.m3u8'
+        playlist.parent.mkdir()
+        playlist.write_text(f'#EXTM3U\n{self.songs[0]}\n')
+        out = self.tmp / 'out'
+        reads = {
+            'catalog of Serato': (self.root, lambda e: e.catalog(self.settings, 'serato')),
+            'catalog of rekordbox': (self.master, lambda e: e.catalog(self.settings, 'rekordbox')),
+            'catalog of a file': (playlist, lambda e: e.catalog(self.settings, FileSource(playlist))),
+            'review of rekordbox': (self.master, lambda e: e.preview(self.settings, None)),
+            'review of a file': (playlist, lambda e: e.preview(self.settings, None, source=FileSource(playlist))),
+            'XML from Serato': (self.root, lambda e: e.preview_xml(self.settings, None)),
+            'XML from a file': (playlist, lambda e: e.preview_xml(self.settings, None, source=FileSource(playlist))),
+            'M3U from Serato': (self.root, lambda e: e.export_m3u(self.settings, None, out, source='serato')),
+            'M3U from rekordbox': (self.master, lambda e: e.export_m3u(self.settings, None, out, source='rekordbox')),
+            'M3U from a file': (playlist, lambda e: e.export_m3u(self.settings, None, out,
+                                                                source=FileSource(playlist)))}
+        for name, (path, read) in reads.items():
+            for closed in (path, path.parent):
+                with self.subTest(read=name, closed=closed.name), barrier(closed, ['chmod', '000']):
+                    engine = self.engine()
+                    with self.assertRaises(SyncError) as caught:
+                        read(engine)
+                    message = str(caught.exception)
+                    self.assertRegex(message, "isn't allowed to open .*In Finder.*, then try again")
+                    self.assertIn(str(path), message)
+                    if not name.startswith('catalog'):
+                        self.assertEqual(engine.status['message'], message)
+
+    def test_a_music_folder_opened_again_while_undo_looks_for_copies(self):
+        ident = self.fresh()
+        failing = PermissionError(errno.EACCES, 'Permission denied', str(self.songs[1]))
+        with mock.patch.object(module, 'discard_copy', side_effect=failing):
+            with self.assertRaisesRegex(SyncError, "isn't allowed to open .*In Finder.*, then try again"):
+                self.engine().restore(ident)
+        self.assertPutBackLater(ident)
 
 
 if __name__ == '__main__':

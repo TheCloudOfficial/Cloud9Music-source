@@ -169,6 +169,10 @@ class Reader(Temp):
         self.assertEqual({playlist.id for playlist in library.playlists}, {'p', 'folders', 'original'})
         self.assertEqual(fingerprint(source), before)
 
+    def assertAnalyseAgain(self, library):
+        message, = [warning['message'] for warning in library.warnings if warning['code'] == 'grid_read']
+        self.assertRegex(message, r'[^.]\. Analyse the song again in rekordbox\.$')
+
     def test_a_malformed_grid_is_reported_without_aborting_the_library(self):
         music = self.file('music.wav', b'fixture')
         self.file('share/ANLZ0000.DAT', analysis_file([(0, 1, 12000), (0, 2, 12000)]))
@@ -177,7 +181,7 @@ class Reader(Temp):
         library = read_library(source, self.tmp / 'work')
         self.assertEqual(list(library.tracks), ['a'])
         self.assertEqual((library.tracks['a'].grid, library.tracks['a'].grid_state), ('', 'unsupported'))
-        self.assertIn('grid_read', warning_codes(library))
+        self.assertAnalyseAgain(library)
 
     def quantized_grid(self):
         music = self.file('music.wav', b'disposable')
@@ -205,7 +209,7 @@ class Reader(Temp):
             library = read_library(source, self.tmp / 'work')
         track = library.tracks['a']
         self.assertEqual((track.grid_state, track.grid), ('unsupported', ''))
-        self.assertIn('grid_read', warning_codes(library))
+        self.assertAnalyseAgain(library)
 
     def test_analysis_paths_stay_under_the_approved_root(self):
         music = self.file('music.wav')

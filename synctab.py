@@ -21,7 +21,7 @@ from flask import Blueprint, jsonify, request
 
 import faults
 import mediain
-from libsync.engine import UNFINISHED, Engine, Settings, held_tags, name_kept, unpack_tags
+from libsync.engine import UNFINISHED, Engine, Settings, left_by_sync, name_kept
 from libsync.m3u_export import file_name, numbered
 from libsync.safety import CratesChanged, OperationCancelled, SyncError, running_dj_apps
 from libsync.serato_library import default_path
@@ -217,11 +217,9 @@ def _tell_cut_off(engine: Engine) -> None:
                 record = json.loads(file.read_text(encoding="utf-8"))
                 if record["status"] not in ("writing", "restoring"):
                     continue
-                song = json.loads((job / "tags.json").read_text(encoding="utf-8"))[record["index"]]
-                if song["path"] == record["path"] and held_tags(song["path"]) in (
-                        unpack_tags(song["old"]), unpack_tags(song["new"])):
+                if left_by_sync(record):
                     for before in filter(None, (record["before"], record.get("after"))):
-                        _tell_grids(song["path"], before)
+                        _tell_grids(record["path"], before)
             except Exception as e:  # noqa: BLE001 - the other songs still count, and Undo says what is wrong
                 faults.report(e)
 

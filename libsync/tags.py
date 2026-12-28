@@ -14,7 +14,7 @@ from mutagen.aiff import AIFF
 from mutagen.flac import FLAC
 from mutagen.mp4 import MP4, MP4FreeForm, AtomDataType
 from .model import effective_color_rgb
-from .safety import (SyncError, clone_file, cloud_only, discard_copy, durable_replace, file_stamp, plain_error,
+from .safety import (SyncError, clone_file, cloud_only, discard_copy, file_stamp, plain_error, replace_unchanged,
                      stat_stamp)
 
 NAMES=('Serato Markers2','Serato Markers_','Serato BeatGrid','Serato Tempo Map')
@@ -365,9 +365,8 @@ def write_tags(path, values, expected_stamp=None, *, copy=None, before_replace=l
             handle.flush()
             os.fsync(handle.fileno())
         before_replace()
-        if file_stamp(song) != expected:
+        if not replace_unchanged(copy, song, expected):
             raise SongChanged(f'This song changed while its cues were being written: {path}.')
-        durable_replace(copy, song)
     except (OSError, MutagenError) as error:
         if isinstance(error, PermissionError) or getattr(error, 'errno', None) == errno.EROFS:
             raise SyncError(f'{NOT_ALLOWED.format(path)}, then try again.') from error

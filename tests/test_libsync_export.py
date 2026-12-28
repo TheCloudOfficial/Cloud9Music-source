@@ -156,6 +156,14 @@ class SeratoToXml(SeratoCase):
                     self.assertEqual(marker.attrib, {'Type': '4', 'Start': '1.25', 'End': '2.75', 'Num': '-1',
                                                      'Name': label, 'Red': '39', 'Green': '170', 'Blue': '225'})
 
+    def test_a_damaged_grid_says_how_to_get_a_new_one(self):
+        self.add_crate(2, 1, 'Set')
+        self.add_asset(1, self.song('grid.wav'), 2)
+        _, _, _, warnings, *_ = make_export(self.db, '2026-11-27', set(), no_check,
+                                            read_cached_tags=lambda *_: {'Serato BeatGrid': b'damaged'})
+        self.assertEqual([(w['code'], w['message']) for w in warnings], [
+            ('grid_read', 'grid.wav: Unsupported Serato beatgrid. Analyse the song again in rekordbox.')])
+
     def test_warns_on_lost_marker_features_without_dropping_valid_markers(self):
         self.add_crate(2, 1, 'Set')
         self.add_asset(1, self.song('markers.wav'), 2)
@@ -385,6 +393,8 @@ class LibraryToXml(Temp):
         self.assertEqual(len(ET.fromstring(xml).findall('./COLLECTION/TRACK')), 1)
         self.assertEqual((len(media), skipped), (1, 5))
         self.assertGreaterEqual({w['code'] for w in warnings}, {'collection_skipped', 'grid_read'})
+        self.assertRegex(next(w['message'] for w in warnings if w['code'] == 'grid_read'),
+                         r'^[^.]+\.wav: .*[^.]\. Analyse the song again in rekordbox\.$')
         self.assertEqual(next(c for c in crates if c['id'] == 'set')['skipped'], 5)
 
     def test_cloud_only_file_is_left_out(self):

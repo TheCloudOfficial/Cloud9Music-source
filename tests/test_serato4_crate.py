@@ -236,7 +236,7 @@ class Refusals(Serato4Case):
         self.assertIn("OSError", log.getvalue())
 
     def test_a_full_disk_is_named(self):
-        for where, file in (("engine.durable_replace", None), ("engine.snapshot", str(self.root))):
+        for where, file in (("engine.replace_unchanged", None), ("engine.snapshot", str(self.root))):
             full = OSError(errno.ENOSPC, "No space left on device", file)
             with self.subTest(where=where), mock.patch(f"libsync.{where}", side_effect=full):
                 self.refused("disk.* is full. Free some space on it, then try again.$")

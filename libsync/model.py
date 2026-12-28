@@ -6,6 +6,11 @@ from unicodedata import normalize
 from .safety import SyncError
 
 
+def grid_problem(text):
+    """Why a beat grid can't be used, and how to get a new one."""
+    return f'{str(text).rstrip(".")}. Analyse the song again in rekordbox.'
+
+
 def canonical_date(value):
     """Return an exact YYYY-MM-DD calendar date, or None for an unknown date."""
     if not isinstance(value, str) or len(value) != 10:

@@ -19,6 +19,8 @@ COPYFILE_ALL = 0xF
 COPYFILE_CLONE = 1 << 24
 ATTR_BIT_MAP_COUNT = 5
 ATTR_CMN_CRTIME = 0x200
+RENAME_SWAP = 2
+SIDECARS = ('-wal', '-shm', '-journal')
 
 
 class SyncError(Exception):
@@ -36,6 +38,10 @@ def keepable(message, kept=()):
 
 class OperationCancelled(SyncError):
     pass
+
+
+class LibraryChanged(SyncError):
+    """Another program was busy with the Serato library, so it was not replaced."""
 
 
 class CratesChanged(SyncError):
@@ -66,14 +72,23 @@ def same_file(saved, current):
     return all(saved[key] == current[key] for key in current if key != 'device')
 
 
+def same_data(saved, now):
+    """Whether only a file's details can differ: its lock, its permissions or its Finder tags."""
+    return bool(saved and now) and all(saved[key] == now[key] for key in ('inode', 'size', 'mtime'))
+
+
 def fingerprint(path):
-    return {suffix: file_stamp(str(path) + suffix) for suffix in ('', '-wal', '-shm', '-journal')}
+    return {suffix: file_stamp(str(path) + suffix) for suffix in ('', *SIDECARS)}
+
+
+def has_journals(path):
+    return any(Path(str(path) + suffix).exists() for suffix in SIDECARS)
 
 
 def require_no_journals(path):
-    if any(Path(str(path) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
-        raise SyncError("Serato DJ hasn't finished saving its library. "
-                        'Open Serato DJ, quit it, then check the changes again.')
+    if has_journals(path):
+        raise LibraryChanged("Serato DJ hasn't finished saving its library. "
+                             'Open Serato DJ, quit it, then check the changes again.')
 
 
 def fsync_file(path):
@@ -150,6 +165,37 @@ def durable_replace(source, destination):
     fsync_dir(Path(destination).parent)
 
 
+def swap_files(source, destination):
+    """Exchange two files in one step. Only APFS can: on other disks source replaces destination and is gone."""
+    system = ctypes.CDLL(None, use_errno=True)
+    if system.renamex_np(os.fsencode(source), os.fsencode(destination), RENAME_SWAP):
+        code = ctypes.get_errno()
+        if code not in (errno.ENOTSUP, errno.EINVAL):
+            raise OSError(code, os.strerror(code), str(destination))
+        os.replace(source, destination)
+
+
+def replace_unchanged(source, destination, expected, still_free=lambda: True):
+    """Put source in destination's place. False when another app changed destination, which then stays as it is.
+
+    A change can come after any check, so the file that came out is checked too, where the disk can swap files.
+    """
+    if file_stamp(destination) != expected:
+        return False
+    try:
+        swap_files(source, destination)
+    except FileNotFoundError:
+        if file_stamp(destination) is None:
+            return False
+        raise
+    came_out = file_stamp(source)
+    replaced = came_out is None or same_data(expected, came_out) and still_free()
+    if not replaced:
+        swap_files(source, destination)
+    fsync_dir(Path(destination).parent)
+    return replaced
+
+
 def clone_file(source, target):
     """Copy a file with everything macOS keeps about it. On APFS this takes almost no extra space."""
     system = ctypes.CDLL(None, use_errno=True)
@@ -179,7 +225,7 @@ def discard_copy(path):
 
 
 def plain_error(error, path):
-    """Name the disk when it is full. mutagen wraps the system's error, so look behind it too."""
+    """Name the disk when it is full, or the file that can't be opened. mutagen wraps the system's error."""
     if isinstance(error, SyncError):
         return error
     cause = error
@@ -187,6 +233,9 @@ def plain_error(error, path):
         inner = cause.args[0] if cause.args and isinstance(cause.args[0], BaseException) else None
         cause = inner or cause.__cause__
     if cause is None:
+        if isinstance(error, PermissionError):
+            return SyncError(f"Cloud9Music isn't allowed to open {error.filename or path}. In Finder, check Sharing & "
+                             'Permissions for it and its folder, then try again.')
         return error
     mount = next(folder for folder in (Path(path), *Path(path).parents) if os.path.ismount(folder))
     disk = "This Mac's disk" if mount in (Path('/'), Path('/System/Volumes/Data')) else f'The disk “{mount.name}”'
