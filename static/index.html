@@ -359,8 +359,8 @@
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-size: var(--fs-l); padding: 6px 20px; }
   button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
   /* off: a dashed outline with no fill, so it never reads as something you just haven't picked */
-  :is(button, input, select, textarea):disabled { opacity: .5; cursor: default; transform: none; }
-  button:disabled, button.primary:disabled { background: none; border: 1px dashed var(--edge); color: var(--text); }
+  :is(button, input, select, textarea):disabled, button[aria-disabled="true"] { opacity: .5; cursor: default; transform: none; }
+  button:disabled, button.primary:disabled, button[aria-disabled="true"] { background: none; border: 1px dashed var(--edge); color: var(--text); }
   /* Quiet actions: a faint pill that firms up on hover, so they read as something to press. */
   button.link, a.link { min-height: 24px; display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; line-height: 1.35;
            background: var(--band); border: 1px solid transparent; color: var(--muted); padding: 4px 12px;
@@ -875,7 +875,7 @@
     color: var(--muted); overflow-wrap: anywhere; }
   .sy-acts { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px;
     margin-top: 12px; }
-  .sy-acts .hint { flex: 1 1 280px; margin: 0; }
+  .sy-acts .hint { flex: 1 1 280px; max-width: none; margin: 0; }
   .sy-row { display: grid; grid-template-columns: 160px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center;
     min-height: 44px; padding: 6px 0; border-top: 1px solid var(--line-soft); }
   .sy-row time { color: var(--muted); font-size: var(--fs-m); font-variant-numeric: tabular-nums; }
@@ -1312,8 +1312,8 @@
     <div class="card sy-panel" id="sy-recovery" hidden></div>
     <div class="card">
       <h2 class="an-title">Sync your libraries</h2>
-      <p class="hint an-intro">Move playlists, cues and beat grids between rekordbox and Serato DJ. You see every
-        change before anything is written, and Undo puts it back.</p>
+      <p class="hint an-intro">Move playlists, cues and beat grids between rekordbox and Serato DJ. You see what
+        will change before anything is written, and you can undo a sync until Serato DJ changes its library.</p>
       <div class="an-cols sy-cols">
         <div>
           <h3 id="sy-from-h">From</h3>

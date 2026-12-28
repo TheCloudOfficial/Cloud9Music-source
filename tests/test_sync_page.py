@@ -34,6 +34,7 @@ class El {
   get id() { return this.attrs.id || ""; }
   get className() { return this.attrs.class || ""; }
   set className(v) { this.attrs.class = v; }
+  get isConnected() { return document.contains(this); }
   get hidden() { return "hidden" in this.attrs; }
   set hidden(v) { if (v) this.attrs.hidden = ""; else delete this.attrs.hidden; }
   get tabIndex() { return Number(this.attrs.tabindex ?? -1); }
@@ -58,6 +59,7 @@ class El {
   contains(x) { for (; x; x = x.parentNode) if (x === this) return true; return false; }
   all() { return this.children.flatMap((k) => [k, ...k.all()]); }
   matches(s) {
+    if (s === "[hidden]") return this.hidden;
     const m = /^(\w+)?(?:#([\w-]+))?(?:\.([\w-]+))?(?:\[(\w+)=([\w-]+)\])?$/.exec(s);
     if (!m) throw new Error("selector " + s);
     return (!m[1] || this.tagName === m[1].toUpperCase()) && (!m[2] || this.id === m[2])
@@ -87,7 +89,7 @@ class El {
     }
     this.fire("click");
   }
-  focus() { document.activeElement = this; }
+  focus() { if (canFocus(this)) document.activeElement = this; }
   scrollIntoView(how) { scrolled.push([this.attrs["aria-labelledby"] || this.id, how?.block]); }
 }
 const build = (n) => {
@@ -97,6 +99,7 @@ const build = (n) => {
   e.append(...n.kids.map(build));
   return e;
 };
+const canFocus = (e) => e.isConnected && !e.disabled && !e.closest("[hidden]");
 const window = new El("window"), document = new El("document");
 document.body = document.activeElement = new El("body");
 document.append(document.body);
@@ -150,6 +153,8 @@ const lose = (path) => { S.on[path] = () => { throw new TypeError("Load failed")
 const answer = (path) => { delete S.on[path]; };
 
 // What a person sees and does.
+const focused = () => canFocus(document.activeElement) ? document.activeElement : document.body;
+const click = async (name) => { button(name).focus(); await press(name); };
 const seen = (e) => { for (let x = e; x; x = x.parentNode) if (x.hidden) return false; return true; };
 const spell = (e) => e.hidden ? "" : e.kids.map((k) => k instanceof El ? spell(k) : k).join(" ");
 const words = (id = "tab-sync") => spell($(`#${id}`)).replace(/\s+/g, " ").trim();
@@ -255,7 +260,8 @@ class Markup(unittest.TestCase):
         text = re.sub(r"\s+", " ", SECTION) + JS
         for words in ("Sync your libraries",
                       "Move playlists, cues and beat grids between rekordbox and Serato DJ. "
-                      "You see every change before anything is written, and Undo puts it back.",
+                      "You see what will change before anything is written, and you can undo a sync until Serato DJ "
+                      "changes its library.",
                       "Both apps use the same music files. Nothing is copied or moved.",
                       "Reading your rekordbox library…",
                       "Sync needs Serato DJ 4. Open it once, add a song, then quit it and come back.",
@@ -265,7 +271,19 @@ class Markup(unittest.TestCase):
                       "A sync was cut off before it finished.",
                       "Keep my newer changes and finish"):
             self.assertIn(words, text)
-        self.assertNotIn("Library Sync", text)
+
+    def test_undo_comes_before_serato_dj_opens(self):
+        for script in ("commands.js", "playlists.js"):
+            text = (ROOT / "static" / script).read_text(encoding="utf-8")
+            self.assertRegex(text, r"[Uu]ndo[^.]*, do (?:it|that) before you open Serato DJ")
+
+    def test_help_says_what_happens_to_drives_and_old_backups(self):
+        guide = re.sub(r"<[^>]+>", "", (ROOT / "static" / "help.html").read_text(encoding="utf-8"))
+        for words in ("With Serato DJ 4, songs on a drive are skipped",
+                      "older Serato DJ, they go into that drive's Serato library",
+                      "backup was made", "check changes for a sync"):
+            self.assertIn(words, guide)
+        self.assertNotIn("It needs Serato DJ 4.", guide)
 
     def test_undo_never_promises_the_same_files(self):
         self.assertNotRegex(SECTION + JS, r"(?i)identical|music files back|exactly as")
@@ -295,7 +313,7 @@ class Markup(unittest.TestCase):
         text = guide.partition('<h2 id="help-syncing-your-libraries">')[2].partition("<h2")[0]
         for words in ("same music files", "replaces", "Undo", "opening Serato DJ"):
             self.assertIn(words, text)
-        self.assertNotRegex(text, r"(?i)identical|exactly as|Library Sync")
+        self.assertNotRegex(text, r"(?i)identical|exactly as")
 
     def test_the_commands(self):
         tab, check = commands.COMMANDS["tabSync"], commands.COMMANDS["syncCheck"]
@@ -372,6 +390,16 @@ class Tree(unittest.TestCase):
         self.assertIn("Nothing matches “zz”.", r["none"])
         self.assertEqual(r["ticks"]["Weddings"], "mixed")
 
+    def test_each_row_says_its_place_in_its_folder(self):
+        r = run("""await open(); item("Weddings").querySelector(".sy-tri").click();
+                   const places = () => items().map((i) => [label(i), i.getAttribute("aria-posinset"),
+                                                            i.getAttribute("aria-setsize")]);
+                   out.open = places(); find("in"); out.found = places();""")
+        self.assertEqual(r["open"], [["Weddings", "1", "3"], ["Dinner", "1", "2"], ["Late", "2", "2"],
+                                     ["Opening", "2", "3"], ["No count", "3", "3"]])
+        self.assertEqual([row[1:] for row in r["found"]], [[str(n + 1), str(len(r["found"]))]
+                                                           for n in range(len(r["found"]))])
+
     def test_only_open_branches_of_a_big_library_are_drawn(self):
         r = run("""const tree = [];
                    for (let f = 0; f < 50; f++) {
@@ -411,10 +439,17 @@ class Tree(unittest.TestCase):
 
     def test_another_source_picked_while_reading(self):
         r = run("""await visit(); S.state.job = job("catalog", "running"); await tick(); await from("serato");
-                   out.stops = posts("stop").length;
+                   out.stops = posts("stop"); out.id = S.state.job.id;
                    S.state.job = { ...S.state.job, status: "cancelled", message: "Stopped." }; await tick();
                    out.read = posts("catalog").map((c) => c.source);""")
-        self.assertEqual((r["stops"], r["read"]), (1, ["rekordbox", "serato"]))
+        self.assertEqual((r["stops"], r["read"]), ([{"id": r["id"]}], ["rekordbox", "serato"]))
+
+    def test_another_source_never_stops_another_pages_job(self):
+        r = run("""await visit(); S.state.job = job("apply", "running"); await tick(); await from("serato");
+                   out.apply = posts("stop").length;
+                   S.state.job = job("catalog", "running", { source: "file", file: "/m/theirs.m3u8" }); await tick();
+                   await from("rekordbox"); await from("serato"); out.read = posts("stop").length;""")
+        self.assertEqual((r["apply"], r["read"]), (0, 0))
 
     def test_a_read_for_another_page_never_lands_under_this_source(self):
         r = run("""await visit(); const old = [row("s", "root", "Their crate")]; await from("serato");
@@ -478,6 +513,19 @@ class Review(unittest.TestCase):
             self.assertIn(part, r["words"])
         self.assertEqual(r["focus"], "What will change in Serato DJ")
         self.assertEqual((r["off"], r["applied"]), (False, 0))
+
+    def test_a_skipped_playlist_is_named_in_a_review_and_after_an_export(self):
+        r = run("""const message = "“Peak” was skipped, because Cloud9Music can't work it out.";
+                   await check(REPORT({ warnings: [{ code: "smart_unsupported", count: 1, examples: [{ message }] }] }));
+                   out.review = words("sy-out"); await to("m3u"); $("#sy-save").click(); await rest();
+                   await end("export", { folder: "/m/Playlists", file: null, playlists: 1, songs: 2, skipped: 0,
+                                         warnings: [{ code: "smart_unsupported", message }] });
+                   out.export = words("sy-out");""")
+        for part in ("Intelligent playlists that were skipped (1)",
+                     "Cloud9Music can't work out which songs they hold, so it left them out.", "“Peak” was skipped"):
+            self.assertIn(part, r["review"])
+            self.assertIn(part, r["export"])
+        self.assertIn("Saved 1 playlist file with 2 songs", r["export"])
 
     def test_every_kind_of_warning_is_in_words(self):
         r = run("""const w = (code, count, message, path) => ({ code, count, examples: [{ message, path }] });
@@ -621,15 +669,58 @@ class Jobs(unittest.TestCase):
     def test_a_running_one_shows_its_words_and_can_be_stopped(self):
         r = run("""await ask(); S.state.job = job("preview", "running", { message: "Checking songs: 1,200 / 70,000" });
                    await tick(); out.words = words("sy-work"); out.every = timers.filter((t) => t.f).map((t) => t.ms);
-                   await press("Stop"); out.stops = posts("stop").length;
+                   await press("Stop"); out.stops = posts("stop"); out.id = S.state.job.id;
                    S.state.job.stopping = true; await tick(); out.stopping = words("sy-work");
-                   out.off = $("#sy-stop").disabled;
+                   out.off = $("#sy-stop").getAttribute("aria-disabled");
+                   await press("Stop"); out.once = posts("stop").length;
                    put({ ...S.state.job, status: "cancelled", message: "Stopped. Nothing was changed." });
                    await tick(); out.after = words("sy-out"); out.gone = $("#sy-work").hidden;""")
         self.assertIn("Checking songs: 1,200 / 70,000", r["words"])
-        self.assertEqual((r["every"], r["stops"], r["off"], r["gone"]), ([1000], 1, True, True))
+        self.assertEqual((r["every"], r["stops"], r["off"], r["once"], r["gone"]),
+                         ([1000], [{"id": r["id"]}], "true", 1, True))
         self.assertIn("Stopping…", r["stopping"])
         self.assertEqual(r["after"], "Stopped. Nothing was changed.")
+
+    def test_stop_waits_until_it_knows_which_job(self):
+        r = run("""await open(); item("Opening").click(); put(job("preview", "done", { selected: ["x"] }), REPORT());
+                   S.on["/api/sync/preview"] = () => new Promise(() => {}); await press("Check changes");
+                   out.early = $("#sy-stop").getAttribute("aria-disabled"); await press("Stop");
+                   out.none = posts("stop").length; S.state.job = job("preview", "running"); await tick();
+                   await press("Stop"); out.stops = posts("stop"); out.id = S.state.job.id;""")
+        self.assertEqual((r["early"], r["none"], r["stops"]), ("true", 0, [{"id": r["id"]}]))
+
+    def test_a_stop_that_came_too_late_is_not_shown_on_the_next_job(self):
+        r = run("""await ask(); put(job("preview", "running")); await tick();
+                   S.on["/api/sync/stop"] = () => { S.state.job = job("export", "running", { message: "Saving" });
+                                                    return { stopping: false }; };
+                   await press("Stop"); out.words = words("sy-work");""")
+        self.assertEqual(r["words"], "Saving Stop")
+
+    def test_the_focus_goes_to_stop_and_comes_back(self):
+        r = run("""await open(); item("Opening").click(); await click("Check changes"); out.check = focused().id;
+                   put(job("preview", "running")); await tick(); await click("Stop"); out.stopping = focused().id;
+                   await end("preview", REPORT()); out.review = focused().id;
+                   await click("Read again"); out.read = focused().id;
+                   await end("catalog", { tree: TREE }); out.back = focused().textContent;
+                   await click("Sync to Serato"); out.sync = focused().id;""")
+        self.assertEqual((r["check"], r["stopping"], r["review"]), ("sy-stop", "sy-stop", "sy-review-h"))
+        self.assertEqual((r["read"], r["back"], r["sync"]), ("sy-stop", "Read again", "sy-stop"))
+
+    def test_the_focus_never_falls_to_the_page(self):
+        r = run("""await open(); item("Opening").click(); $("#sy-go").focus();
+                   put(job("preview", "running", { selected: ["x"] })); await window.C9Sync.load();
+                   out.theirs = focused().id;
+                   await end("preview", REPORT(), { selected: ["x"] }); out.after = focused().id;
+                   S.state.sending = true; await window.C9Sync.load(); out.sending = focused().getAttribute("value");
+                   S.state.sending = false; await tick(); await click("Read again"); items()[1].focus();
+                   await end("catalog", { tree: TREE }); out.row = label(focused());""")
+        self.assertEqual((r["theirs"], r["after"], r["sending"], r["row"]),
+                         ("sy-stop", "sy-go", "rekordbox", "Opening"))
+
+    def test_a_read_nobody_asked_for_leaves_the_focus_alone(self):
+        r = run("""await open(); $("input[value=serato]").focus(); await from("serato");
+                   out.focus = focused().getAttribute("value"); out.read = posts("catalog").length;""")
+        self.assertEqual((r["focus"], r["read"]), ("serato", 2))
 
     def test_leaving_the_tab_stops_the_polling_and_coming_back_finds_the_result(self):
         r = run("""await ask(); S.state.job = job("preview", "running"); await tick(); await leave();
@@ -776,6 +867,7 @@ class Jobs(unittest.TestCase):
         self.assertEqual((r["focus"], r["review"]), ("Synced. Open Serato DJ to see it.", False))
         self.assertEqual((len(r["asked"]), r["undo"]), (1, [{"id": "r1"}]))
         self.assertRegex(r["asked"][0], "Serato library, and the cues and beat grids")
+        self.assertIn("do it before you open Serato DJ", r["words"])
 
     def test_an_app_that_is_open_is_named_and_the_review_stays(self):
         r = run("""await check(); S.state.running = ["Serato DJ Pro"]; await press("Sync to Serato");
@@ -815,6 +907,7 @@ class Jobs(unittest.TestCase):
         self.assertIn("Making the playlist files…", r["busy"])
         self.assertIn("Saved 2 playlist files with 30 songs", r["words"])
         self.assertIn("4 songs left out", r["words"])
+        self.assertIn("Songs that are only in the cloud are included", r["words"])
 
     def test_a_playlist_file(self):
         r = run("""await open(); await from("file"); out.reads = posts("catalog").length; out.to = targets();
@@ -880,12 +973,74 @@ class Undo(unittest.TestCase):
         for words, part in zip(r["words"], parts):
             self.assertIn(part, words)
 
+    def test_a_send_is_named_and_the_page_goes_on_when_it_ends(self):
+        r = run("""S.state.sending = true; S.state.history = [past("a", "complete"), past("s", "running")];
+                   await visit(); out.words = words(); out.off = button("Undo").disabled; out.stop = !!button("Stop");
+                   out.reads = posts("catalog").length; await window.C9Sync.undo("a"); out.undo = posts("undo").length;
+                   S.state.sending = false; S.state.history = [past("a", "complete"), past("s", "complete")];
+                   await tick(); out.after = posts("catalog").length; await end("catalog", { tree: TREE });
+                   out.done = words(); out.on = button("Undo").disabled;""")
+        self.assertIn("Send to Serato, or its Undo, is running.", r["words"])
+        self.assertNotIn("cut off", r["words"])
+        self.assertEqual((r["off"], r["stop"], r["reads"], r["undo"]), (True, False, 0, 0))
+        self.assertNotIn("is running", r["done"])
+        self.assertEqual((r["after"], r["on"]), (1, False))
+
     def test_a_sync_that_was_cut_off_comes_first(self):
         r = run("""S.state.recovery = S.state.history = [past("z", "recovery_required")]; await check();
                    out.words = words("sy-recovery"); out.off = button("Sync to Serato").disabled;
                    $("#sy-recovery").querySelector("button").click(); await rest(); out.undo = posts("undo");""")
         self.assertIn("A sync was cut off before it finished.", r["words"])
         self.assertEqual((r["off"], r["undo"]), (True, [{"id": "z"}]))
+
+
+ANALYZE_JS = (ROOT / "static" / "analyze.js").read_text(encoding="utf-8")
+ANALYZE_PAGE = r"""
+const els = {};
+const el = () => ({ value: "", options: [], dataset: {}, on: {}, innerHTML: "",
+                    addEventListener(type, f) { this.on[type] = f; }, add() {}, scrollIntoView() {} });
+const $ = (s) => els[s] ||= el();
+const document = { querySelector: $, querySelectorAll: () => [], addEventListener() {} };
+const window = {}, GridPlayer = {}, confirm = () => true, esc = (s) => String(s);
+const batch = { id: "b", name: "Set", status: "done", counts: {}, options: {}, source: { label: "Set" } };
+let undo;
+const api = async (path) => {
+  if (path === "/api/grid/serato/undo") return undo();
+  if (path === "/api/grid/batches") return { batches: [batch], busy: false };
+  return { status: "done", items: [] };
+};
+const click = async () => {
+  const card = { dataset: { batch: "b" } }, button = { dataset: { act: "undo-serato" } };
+  await $("#an-batches").on.click({ target: { closest: (s) => s === "[data-act]" ? button : card } });
+  for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r));
+  return /role="status">([^<]*)</.exec($("#an-batches").innerHTML)[1];
+};
+"""
+
+
+def undo_said(answer):
+    """What the Analyze & Prep card says after its Serato Undo, for this answer (JavaScript) from the server."""
+    code = "\n".join([ANALYZE_PAGE, ANALYZE_JS, f"undo = () => {answer}; click().then((t) => console.log(t));"])
+    done = subprocess.run([NODE, "-"], input=code, capture_output=True, text=True, timeout=30)
+    if done.returncode:
+        raise AssertionError(done.stderr[-1500:])
+    return done.stdout.strip()
+
+
+class AnalyzeUndo(unittest.TestCase):
+    def test_it_names_the_analysis_send_that_was_undone(self):
+        said = undo_said('({ undone: "analysis of 3 tracks", kind: "analysis" })')
+        self.assertEqual(said, "Undone: the analysis of 3 tracks. The Serato tags of the files in that send are back "
+                               "to how they were before it.")
+
+    def test_a_crate_that_was_undone_instead_is_named(self):
+        said = undo_said('({ undone: "Cloud9 Music › Set" })')
+        self.assertEqual(said, "Undone: the crate “Cloud9 Music › Set”, not this analysis. "
+                               "To undo this analysis, click Undo again.")
+
+    def test_songs_that_were_left_are_said_in_the_servers_words(self):
+        said = undo_said('{ throw new Error("Undo restored 1 of 2 files. These songs changed."); }')
+        self.assertEqual(said, "Undo restored 1 of 2 files. These songs changed.")
 
 
 if __name__ == "__main__":

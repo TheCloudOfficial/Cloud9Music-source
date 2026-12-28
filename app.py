@@ -493,13 +493,18 @@ _writing: set = set()
 @app.before_request
 def note_writing():
     if request.method == "POST" and request.path.endswith(WRITES):
-        g.writing = object()
+        g.writing = (request.path, object())
         _writing.add(g.writing)
 
 
 @app.teardown_request
 def done_writing(_err=None):
     _writing.discard(g.pop("writing", None))
+
+
+def sending_to_serato() -> bool:
+    """A crate for Serato DJ, or its Undo, is being written."""
+    return any(path.endswith(("/serato/crate", "/serato/undo")) for path, _ in list(_writing))
 
 
 def writing() -> bool:
@@ -666,7 +671,7 @@ ANALYZER.on_done = GENRES.consider
 # Explicit / Clean for each new download: vocals separated, then Whisper listens (lyrics.py).
 serato.tagged = synctab.tagged = GRIDS.store.file_changed
 # Sync tab (synctab.py): playlists, cues and beat grids between rekordbox, Serato DJ 4 and playlist files.
-synctab.init(app, data_dir=DATA_DIR, app_version=APP_VERSION, exports=SETS_DIR / "Sync",
+synctab.init(app, data_dir=DATA_DIR, app_version=APP_VERSION, exports=SETS_DIR / "Sync", sending=sending_to_serato,
              rekordbox_db=lambda: next((d["path"] for d in rekordbox.rekordbox_databases() if d["exists"]), None))
 lyrics.init(store=STORE, analyzer=ANALYZER, data_dir=DATA_DIR, tagged=GRIDS.store.file_changed,
             enabled=lambda: load_settings().get("lyrics_check", True))

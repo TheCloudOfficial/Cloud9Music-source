@@ -389,8 +389,9 @@
       else if (act === "undo-serato") {
         if (!confirm("Undo the last thing sent to Serato? For a send from here, this puts back the files' Serato grids, cues, BPM and key as they were just before it. Serato DJ must be closed.")) return;
         const u = await api("/api/grid/serato/undo", {}); delete A.full[id];
-        say(u.kind === "analysis" ? "Undone. Those files' Serato tags are back to how they were before that send."
-          : `Undone. The last Serato send was a crate (“${u.undone}”), so that was undone. Click Undo again to undo this analysis send.`);
+        say(u.kind === "analysis"
+          ? `Undone: the ${u.undone}. The Serato tags of the files in that send are back to how they were before it.`
+          : `Undone: the crate “${u.undone}”, not this analysis. To undo this analysis, click Undo again.`);
       }
       else if (act === "undo") {
         if (!confirm("Undo the last send to rekordbox? This puts back your whole rekordbox library and those analysis files as they were just before it, so anything you changed in rekordbox since then is lost too. rekordbox must be closed.")) return;

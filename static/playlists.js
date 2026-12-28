@@ -237,7 +237,7 @@
       const reasons = {};
       for (const s of r.skipped) reasons[s.why] = (reasons[s.why] || 0) + 1;
       box.innerHTML = `${r.backup ? "Sent to Serato" : "Already in Serato, so nothing changed"}: crate <b>${esc(r.crate)}</b> with ${r.songs} song${r.songs === 1 ? "" : "s"}${
-        r.added ? ` (${r.added} new to Serato's library)` : ""}, on ${esc(r.libraries.join(" and "))}.${r.note ? ` ${esc(r.note)}` : ""} Open Serato DJ to see it.${
+        r.added ? ` (${r.added} new to Serato's library)` : ""}, on ${esc(r.libraries.join(" and "))}.${r.note ? ` ${esc(r.note)}` : ""} Open Serato DJ to see it.${r.backup ? " If you want to undo this, do it before you open Serato DJ." : ""}${
         Object.entries(reasons).map(([why, n]) => ` <span class="warnx">${n} not sent: ${esc(why)}.</span>`).join("")}
         ${r.backup ? '<button class="link" data-serato-undo>Undo</button>' : ""}`;
       if (!r.backup) return keep(earlier);

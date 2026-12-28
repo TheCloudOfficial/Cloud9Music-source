@@ -45,15 +45,24 @@ def tagged(path: str, before) -> None:
     grids still fit. `before` has the file's earlier st_size and st_mtime."""
 
 
-def init(app, *, data_dir: Path, rekordbox_db, app_version: str, exports: Path) -> None:
-    """rekordbox_db() -> the path of the library rekordbox uses, or None."""
+def _log(e: BaseException) -> None:
+    """The disk may be too full for the log too, and the work must go on."""
+    try:
+        faults.report(e)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def init(app, *, data_dir: Path, rekordbox_db, app_version: str, exports: Path, sending=lambda: False) -> None:
+    """rekordbox_db() -> the path of the library rekordbox uses, or None. sending() -> whether Send to Serato or its
+    Undo runs now: they use an engine of their own, with the same records."""
     engine = Engine(data_dir / "sync", app_version, song_written=_song_written)
-    CTX.update(engine=engine, rekordbox_db=rekordbox_db, exports=exports, lock=threading.Lock(), q=queue.Queue(),
-               job=None, last=None, picked=set(), past=({}, []), untold=[])
+    CTX.update(engine=engine, rekordbox_db=rekordbox_db, exports=exports, sending=sending,
+               lock=threading.Lock(), q=queue.Queue(), job=None, last=None, picked=set(), past=({}, []), untold=[])
     try:
         _tell_cut_off(engine)
     except Exception as e:  # noqa: BLE001 - the app must start
-        faults.report(e)
+        _log(e)
     threading.Thread(target=_worker, daemon=True).start()
     app.register_blueprint(bp)
 
@@ -108,7 +117,7 @@ def _run(job: dict, work) -> dict:
         return {"status": "error", "error": str(e), "can_keep": e.can_keep, "kept": list(e.kept),
                 "new_crates": isinstance(e, CratesChanged)}
     except BaseException as e:  # noqa: BLE001 - the only worker must go on, or Quit is refused for good
-        faults.report(e)
+        _log(e)
         return {"status": "error", "error": faults.SORRY}
     if result.get("status") == "cancelled":
         return {"status": "cancelled", "message": result.get("message") or STOPPED}
@@ -210,7 +219,7 @@ def _tell_untold() -> None:
         try:
             _tell_grids(path, before)
         except Exception as e:  # noqa: BLE001 - the sync itself is finished and must be reported as it went
-            faults.report(e)
+            _log(e)
 
 
 def _tell_cut_off(engine: Engine) -> None:
@@ -226,7 +235,7 @@ def _tell_cut_off(engine: Engine) -> None:
                     for before in filter(None, (record["before"], record.get("after"))):
                         _tell_grids(record["path"], before)
             except Exception as e:  # noqa: BLE001 - the other songs still count, and Undo says what is wrong
-                faults.report(e)
+                _log(e)
 
 
 def _write(work) -> dict:
@@ -336,15 +345,19 @@ def api_state():
     job = CTX["job"]
     view = _job_view(job)
     last = _job_view(CTX["last"])        # before the records, so that a sync that is done here is in them
+    sending = CTX["sending"]()
     past = _past()
+    sending = CTX["sending"]() or sending       # one can start or end while the records are read
     ids = {j["sync_id"] for j in (job if view and view["status"] == "running" else None, _running()) if j}
-    history = [e | {"status": "running"} if e["id"] in ids else e for e in past]
+    history = [e | {"status": "running"} if e["id"] in ids or (sending and e["status"] in UNFINISHED) else e
+               for e in past]
     try:
         apps = running_dj_apps()
     except SyncError:                    # the engine checks again, and refuses, before it writes
         apps = []
     return jsonify(serato4=default_path().is_file(), rekordbox=bool(CTX["rekordbox_db"]()), running=apps, job=view,
-                   last=last, history=history[:20], recovery=[e for e in history if e["status"] in UNFINISHED])
+                   last=last, sending=sending, history=history[:20],
+                   recovery=[e for e in history if e["status"] in UNFINISHED])
 
 
 @bp.get("/api/sync/result")
@@ -435,7 +448,7 @@ def api_export():
 @bp.post("/api/sync/stop")
 def api_stop():
     job = _running()
-    if job is None:
+    if job is None or job["id"] != _body().get("id"):
         return jsonify(stopping=False)
     job["stopping"] = True
     # An operation forgets earlier stops as it starts, so one pressed just before that is asked for again.

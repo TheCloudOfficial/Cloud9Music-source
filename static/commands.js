@@ -63,7 +63,7 @@ window.C9Cmd = (() => {
     sendRekordbox: button(() => only("send")), undoRekordbox: button(() => only("undo")),
     sendSerato: { can: () => !!(only("send-serato") || vis("#s-serato")), run: () => {
       if (only("send-serato")) return only("send-serato").click();
-      if (confirm("Send this set to Serato DJ as a crate?\n\nSerato DJ must be closed while this runs. Undo takes the crate out again.")) vis("#s-serato")?.click();
+      if (confirm("Send this set to Serato DJ as a crate?\n\nSerato DJ must be closed while this runs. To undo it, do that before you open Serato DJ again.")) vis("#s-serato")?.click();
     } },
     undoSerato: button(() => only("undo-serato")),
     syncCheck: button(() => vis("#sy-go")),

@@ -74,6 +74,9 @@ class Routes(SyncCase):
         self.assertEqual(response.status_code, 200)
         return response.get_json()
 
+    def stop(self):
+        return self.post("stop", {"id": self.look()["job"]["id"]}).get_json()
+
     def refused(self, response, code, text=None):
         self.assertEqual(response.status_code, code)
         error = response.get_json()["error"]
@@ -156,7 +159,7 @@ class OneJob(Routes):
         self.assertEqual(self.finish()["message"], "")
 
     def test_stop(self):
-        self.assertEqual(self.post("stop").get_json(), {"stopping": False})
+        self.assertEqual(self.post("stop", {"id": None}).get_json(), {"stopping": False})
         started = threading.Event()
 
         def until_stopped(*_args, **_kwargs):
@@ -166,10 +169,20 @@ class OneJob(Routes):
         self.fake("catalog", side_effect=until_stopped)
         self.post("catalog", {"source": "rekordbox"})
         started.wait(5)
-        self.assertEqual(self.post("stop").get_json(), {"stopping": True})
+        self.assertEqual(self.stop(), {"stopping": True})
         job = self.finish()
         self.assertEqual((job["status"], job["message"], job["error"]),
                          ("cancelled", "Stopped. Nothing was changed.", None))
+
+    def test_a_stop_for_another_job_stops_nothing(self):
+        release = self.hold("catalog")
+        self.post("catalog", {"source": "rekordbox"})
+        self.started.wait(5)
+        for body in ({"id": "some-other-job"}, {"id": None}, {}):
+            self.assertEqual(self.post("stop", body).get_json(), {"stopping": False})
+        self.assertFalse(self.look()["job"]["stopping"] or self.eng.stop_requested.is_set())
+        release.set()
+        self.assertEqual(self.finish()["status"], "done")
 
     def test_a_stop_the_engine_clears_as_it_starts_still_counts(self):
         started, asked = threading.Event(), threading.Event()
@@ -186,7 +199,7 @@ class OneJob(Routes):
         self.fake("request_stop", side_effect=lambda: (real(), asked.set()))
         self.post("catalog", {"source": "rekordbox"})
         started.wait(5)
-        self.post("stop")
+        self.stop()
         self.assertEqual(self.finish()["status"], "cancelled")
 
     def test_a_stop_during_a_slow_file_check_writes_nothing(self):
@@ -202,7 +215,7 @@ class OneJob(Routes):
         with mock.patch("os.stat", sleeping_drive):
             self.post("apply", {"id": report["id"], "tags": True})
             self.assertTrue(slow.wait(5))
-            self.assertEqual(self.post("stop").get_json(), {"stopping": True})
+            self.assertEqual(self.stop(), {"stopping": True})
             job = self.finish()
         self.assertEqual((job["status"], job["message"]), ("cancelled", "Stopped. Nothing was changed."))
         self.assertEqual((self.root.read_bytes(), [song.read_bytes() for song in self.songs]), (self.before, songs))
@@ -383,6 +396,17 @@ class Quitting(Routes):
         self.assertEqual(self.finish(self.post("preview", REVIEW))["status"], "cancelled")
 
 
+    def test_an_error_that_cannot_be_logged_ends_only_the_job(self):
+        self.fake("catalog", side_effect=RuntimeError("secret detail"))
+        self.fake("preview", return_value={"status": "cancelled"})
+        with mock.patch("faults.report", side_effect=OSError(28, "No space left on device")):
+            self.post("catalog", {"source": "serato"})
+            self.assertTrue(synctab.CTX["job"]["done"].wait(5))
+            job = self.look()["job"]
+            self.assertEqual((job["status"], job["error"], synctab.busy()), ("error", faults.SORRY, False))
+            self.assertEqual(self.finish(self.post("preview", REVIEW))["status"], "cancelled")
+
+
 class Grids(Routes):
     """Hand-made grids are found by a song's size and date, and a sync changes both."""
     crash = RecoveryCase.crash
@@ -510,6 +534,12 @@ class Grids(Routes):
         self.assertEqual((job["status"], job["message"]), ("done", "Synced. Open Serato DJ to see it."))
         self.assertIn("database is locked", log.getvalue())
 
+    def test_a_finished_sync_is_reported_as_it_went_when_the_log_is_full_too(self):
+        self.told.side_effect = sqlite3.OperationalError("database is locked")
+        with mock.patch("faults.report", side_effect=OSError(28, "No space left on device")):
+            job = self.write(self.review())
+        self.assertEqual((job["status"], job["error"]), ("done", None))
+
     def test_an_accent_that_is_spelled_another_way(self):
         spelled = {form: str(self.tmp / unicodedata.normalize(form, "Séléction/Café.wav")) for form in ("NFC", "NFD")}
         for saved, sent in (("NFD", "NFC"), ("NFC", "NFD")):
@@ -546,6 +576,28 @@ class Past(Routes):
         release.set()
         self.finish()
         self.assertEqual([row["id"] for row in self.look()["recovery"]], [ident])
+
+    def test_a_send_that_is_writing_was_not_cut_off(self):
+        ident, during = self.cut_off(), []
+
+        def send(*_args):
+            during.append(self.look())
+            return {}
+        with mock.patch.object(app.serato, "send_crate", send), mock.patch.object(app.serato, "undo", send):
+            for route, body in (("crate", {"paths": ["/m/a.mp3"], "name": "Set"}), ("undo", {})):
+                response = app.app.test_client().post(f"/api/serato/{route}", json=body)
+                self.assertEqual(response.status_code, 200)
+        self.assertEqual([(state["sending"], state["recovery"], state["history"][0]["status"]) for state in during],
+                         [(True, [], "running")] * 2)
+        state = self.look()
+        self.assertEqual((state["sending"], [row["id"] for row in state["recovery"]]), (False, [ident]))
+
+    def test_a_send_that_starts_or_ends_while_the_records_are_read(self):
+        self.cut_off()
+        for answers in ([False, True], [True, False]):
+            with mock.patch.dict(synctab.CTX, sending=mock.Mock(side_effect=answers)):
+                state = self.look()
+            self.assertEqual((state["sending"], state["recovery"]), (True, []))
 
     def test_every_status_the_engine_has(self):
         kept = [{"kind": kind, "path": "x", "message": "changed"} for kind in ("song", "library")]
@@ -651,6 +703,12 @@ class RealEngine(Routes):
         self.assertIn("DJ_PLAYLISTS", files[0].read_text())
         self.assertEqual(files[0].read_bytes(), files[1].read_bytes())
         self.assertFalse(app.writing())
+
+    def test_an_export_names_the_playlists_it_skipped(self):
+        self.rekordbox("insert into djmdPlaylist values('s','root','Smart',4,2)")
+        answer = self.post("export", {"source": "rekordbox", "selected": ["p", "s"], "target": "m3u"}).get_json()
+        self.assertEqual([warning["code"] for warning in answer["warnings"]], ["smart_unsupported"])
+        self.assertIn("“Smart” was skipped", answer["warnings"][0]["message"])
 
     def test_an_export_that_fails_says_why(self):
         report = self.result(self.finish(self.post("preview", REVIEW)))

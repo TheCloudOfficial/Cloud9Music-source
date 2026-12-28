@@ -11,6 +11,8 @@ window.C9Sync = (() => {
   const NOTHING = "None of these songs are on this Mac, so there's nothing to sync.";
   const CUT_OFF = "A sync was cut off before it finished. "
     + "Undo puts your Serato library, cues and beat grids back as they were.";
+  const SENDING = "Send to Serato, or its Undo, is running. You can sync when it's done.";
+  const UNDO_FIRST = "If you want to undo this, do it before you open Serato DJ.";
   const NO_PLACE = "What Serato has no place for", NO_PLACE_XML = "What a rekordbox XML file has no place for";
   const LOST = "Cloud9Music isn't answering. This page tries again every second. "
     + "If it stays like this, quit Cloud9Music and open it again.";
@@ -49,12 +51,12 @@ window.C9Sync = (() => {
       const up = byId.get(r.parent);
       if (up && up !== r) { r.up = up; up.kids.push(r); } else top.push(r);
     }
-    const walk = (r, level, path) => {
-      Object.assign(r, { level, path });
+    const walk = (rows, level, path) => rows.forEach((r, i) => {
+      Object.assign(r, { level, path, place: i + 1, among: rows.length });
       order.push(r);
-      r.kids.forEach((k) => walk(k, level + 1, [...path, r.name]));
-    };
-    top.forEach((r) => walk(r, 1, []));
+      walk(r.kids, level + 1, [...path, r.name]);
+    });
+    walk(top, 1, []);
     const still = (ids, fits) => new Set([...(ids || [])].filter((id) => byId.has(id) && fits(byId.get(id))));
     return { byId, top, order, shown: [], q: old?.q || "", at: old?.at ?? null,
              picked: still(old?.picked, (r) => !r.kids.length), open: still(old?.open, (r) => r.kids.length) };
@@ -87,12 +89,13 @@ window.C9Sync = (() => {
   const inOrder = (ids) => JSON.stringify(ids && [...ids].sort());
   const readingWords = () => READING[P.source] || `Reading ${P.file?.name}…`;
 
-  function treeRow(t, r, mark) {
+  function treeRow(t, r, mark, i) {
     const flat = !!t.q.trim(), opens = !flat && r.kids.length > 0;
     const songs = typeof r.songs === "number" && !(r.folder && !r.songs);
     const row = h("div", {
         class: "sy-item", role: "treeitem", tabindex: r.id === t.at ? 0 : -1, title: fullName(r), "aria-checked": mark,
-        "aria-level": flat ? 1 : r.level, "aria-expanded": opens ? String(t.open.has(r.id)) : null },
+        "aria-level": flat ? 1 : r.level, "aria-posinset": flat ? i + 1 : r.place,
+        "aria-setsize": flat ? t.shown.length : r.among, "aria-expanded": opens ? String(t.open.has(r.id)) : null },
       h("span", { class: opens ? "sy-tri on" : "sy-tri", "aria-hidden": "true" }),
       h("span", { class: "sy-tick", "aria-hidden": "true" }),
       h("span", { class: "sy-label" }, h("span", { class: "sy-name" }, r.name),
@@ -107,11 +110,13 @@ window.C9Sync = (() => {
     const t = tree(), box = $("#sy-tree");
     if (!t) { box.replaceChildren(); return; }
     const q = t.q.trim().toLowerCase(), m = marks(t), top = box.scrollTop;
+    const held = box.contains(document.activeElement);
     const inOpen = (r) => !r.up || (t.open.has(r.up.id) && inOpen(r.up));
     t.shown = t.order.filter(q ? (r) => fullName(r).toLowerCase().includes(q) : inOpen);
     if (!t.shown.some((r) => r.id === t.at)) t.at = t.shown[0]?.id ?? null;
-    box.replaceChildren(...t.shown.map((r) => treeRow(t, r, m.get(r.id))));
+    box.replaceChildren(...t.shown.map((r, i) => treeRow(t, r, m.get(r.id), i)));
     box.scrollTop = top;
+    if (held) rowAt(t.at)?.focus({ preventScroll: true });
   }
   const rowAt = (id) => [...$("#sy-tree").children].find((x) => x.rowId === id);
   function moveTo(id) {
@@ -188,7 +193,7 @@ window.C9Sync = (() => {
   // ------------------------------------------------------------ jobs
   const visible = () => !$("#tab-sync").hidden && document.visibilityState !== "hidden";
   const running = () => P.st?.job?.status === "running" ? P.st.job : null;
-  const busy = () => !!P.wait || !!running();
+  const busy = () => !!P.wait || !!running() || !!P.st?.sending;
   const busyWith = () => P.wait?.kind || running()?.kind;
 
   function schedule() {
@@ -204,7 +209,10 @@ window.C9Sync = (() => {
     if (kind !== "catalog") { P.asked = { kind, ...body, sync_id: body.id }; P.outcome = null; drawOut(); }
     $("#sy-said").textContent = message;
     paint(); schedule();
-    if (kind !== "catalog") $("#sy-work").scrollIntoView({ block: "nearest" });
+    if (kind !== "catalog") {
+      $("#sy-stop").focus({ preventScroll: true });
+      $("#sy-work").scrollIntoView({ block: "nearest" });
+    }
     try { await api(`/api/sync/${kind}`, body); }
     catch (e) {
       if (P.wait === wait) P.wait = null;
@@ -326,8 +334,11 @@ window.C9Sync = (() => {
     return start("undo", { id }, "Undoing the sync…");
   }
   async function stop() {
+    const job = running();
+    if (!job || P.stopping || job.stopping) return;
     P.stopping = true; paint();
-    try { await api("/api/sync/stop", {}); } catch (e) { P.msg = plain(e); P.stopping = false; }
+    try { await api("/api/sync/stop", { id: job.id }); } catch (e) { P.msg = plain(e); }
+    P.stopping = false;                             // from here the state says it
     await load();
   }
   $("#sy-stop").onclick = stop;
@@ -343,7 +354,7 @@ window.C9Sync = (() => {
     P.source = r.value;
     if (!TARGETS[P.source].includes(P.target)) P.target = TARGETS[P.source][0];
     showSource();
-    if (P.reading && P.reading !== treeKey() && busyWith() === "catalog") stop(); else ensureTree();
+    if (P.reading && P.reading !== treeKey() && running() && isOurs(running())) stop(); else ensureTree();
   }));
   radios("sy-to").forEach((r) => r.addEventListener("change", () => { P.target = r.value; P.msg = ""; paint(); }));
   $("#sy-tags").addEventListener("change", () => paint());
@@ -384,6 +395,8 @@ window.C9Sync = (() => {
     grid_mapping: ["Beat grids that stay as they are"],
     cue_mapping: ["Cues that change a little", "Serato has other kinds of cues than rekordbox."],
     smart_snapshot: ["Intelligent playlists", "They're sent as the songs they hold now."],
+    smart_unsupported: ["Intelligent playlists that were skipped",
+      "Cloud9Music can't work out which songs they hold, so it left them out."],
     duplicate_source: ["The same file more than once", "Each file is sent once."],
     mp3_timing: ["Cues in MP3 files"],
     ownership_damaged: ["Crates from earlier syncs"],
@@ -555,16 +568,20 @@ window.C9Sync = (() => {
     }
     const wrote = P.st?.history.some((x) => x.id === job.sync_id && x.status === "complete");
     return ended(r.message || "Synced. Open Serato DJ to see it.", wrote && r.summary ? stats(r.summary) : null,
-      losses(r.not_transferred, NO_PLACE), wrote ? acts(undoButton(job.sync_id)) : null);
+      losses(r.not_transferred, NO_PLACE),
+      wrote ? acts(h("p", { class: "hint" }, UNDO_FIRST), undoButton(job.sync_id)) : null);
   }
   function exported(ended, job, r) {
     const path = r.file || r.folder;
     const show = () => api("/api/open", { path }).catch((e) => { P.msg = plain(e); paint(); });
+    const unread = r.warnings?.length
+      ? group({ code: "smart_unsupported", count: r.warnings.length, examples: r.warnings }, NOTES.smart_unsupported)
+      : null;
     return ended(r.file ? job.message || "Your XML file is ready. Import it in rekordbox."
         : `Saved ${many(r.playlists, "playlist file")} with ${many(r.songs, "song")}`,
-      r.skipped ? p(`${many(r.skipped, "song")} left out: not on this Mac, or in the cloud. `
-        + "Cloud9Music never downloads songs.") : null,
-      p(path), acts(button("Show in Finder", show)));
+      r.skipped ? p(`${many(r.skipped, "song")} left out, because Cloud9Music can't find the files. `
+        + "Songs that are only in the cloud are included, and never downloaded.") : null,
+      unread, p(path), acts(button("Show in Finder", show)));
   }
   // Each reason once, with the songs it is about under it.
   function stays(label, kept, count) {
@@ -592,8 +609,9 @@ window.C9Sync = (() => {
   }
   function drawOut() {
     P.live = null;
-    $("#sy-out").replaceChildren(...[P.outcome && outcomeCard(P.outcome), P.review && reviewCard(P.review)]
-      .filter(Boolean));
+    const out = $("#sy-out"), held = out.contains(document.activeElement);
+    out.replaceChildren(...[P.outcome && outcomeCard(P.outcome), P.review && reviewCard(P.review)].filter(Boolean));
+    if (held) (out.querySelector("h2") || sourceRadio()).focus({ preventScroll: true });
   }
 
   // ------------------------------------------------------------ earlier syncs
@@ -663,15 +681,27 @@ window.C9Sync = (() => {
       : t && !t.picked.size ? "Pick at least one playlist."
       : files ? "Each playlist becomes one file. No library changes." : t && whole(t) ? ALL : "";
   }
+  const sourceRadio = () => radios("sy-from").find((r) => r.checked);
+  const canFocus = (e) => e?.isConnected && !e.disabled && !e.closest("[hidden]");
+  // `at` had the focus. When a job turned it off or took it away, Stop gets the focus, and `at` has it back later.
+  function keepFocus(at) {
+    if (canFocus(at)) return;
+    const stop = $("#sy-stop"), next = [stop, P.back, sourceRadio()].find(canFocus);
+    if (at !== stop) P.back = at;
+    next?.focus({ preventScroll: true });
+  }
   function paint() {
+    const at = document.activeElement, ours = $("#tab-sync").contains(at);
     const is = busy(), job = running(), cut = P.st?.recovery || [], past = P.st?.history || [];
     paintChoices(tree());
     $("#sy-msg").textContent = P.msg || P.lost;
 
     const stopping = P.stopping || !!job?.stopping;
     $("#sy-work").hidden = !is;
-    $("#sy-doing").textContent = !is ? "" : stopping ? "Stopping…" : job?.message || P.wait?.message || "Working…";
-    $("#sy-stop").disabled = stopping;
+    $("#sy-doing").textContent = !is ? "" : stopping ? "Stopping…" : job?.message || P.wait?.message
+      || (P.st?.sending ? SENDING : "Working…");
+    $("#sy-stop").hidden = !job && !P.wait;
+    $("#sy-stop").setAttribute("aria-disabled", stopping || !job);
     $("#sy-out").hidden = is && busyWith() !== "catalog";
     if (P.review) paintReview();
 
@@ -682,6 +712,7 @@ window.C9Sync = (() => {
     drawIf("past", past, () => $("#sy-list").replaceChildren(...past.map((e) => pastRow(e, pastNote(e)))));
     document.querySelectorAll(".sy-undo").forEach((b) => { b.disabled = is; });
     document.querySelectorAll(".sy-fresh").forEach((b) => { b.disabled = !canAsk() || P.target === "m3u"; });
+    if (ours) keepFocus(at);
   }
 
   const arrive = () => { if (visible()) load(); else { clearTimeout(P.timer); P.watched = false; } };
