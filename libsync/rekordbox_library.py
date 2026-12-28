@@ -6,14 +6,22 @@ import sqlite3
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from functools import lru_cache
 from dateutil.relativedelta import relativedelta
 from .model import (MY_TAG_COUNT_LIMIT, MY_TAG_DEPTH_LIMIT, REKORDBOX_COLORS, Cue, Track, Playlist, Library,
-                    canonical_date, metadata_label, selected_branches, selected_tracks)
+                    canonical_date, metadata_label, selected_branches, selected_tracks, with_song_counts)
 from .safety import SyncError, available, cloud_only, snapshot, file_stamp
 
 PALETTE = {1:0x3A59F6,5:0x6BB2F9,9:0x66DDFB,14:0x4EA192,18:0x51AE7B,22:0x6DDF46,
            26:0xB2DF4A,30:0xB6BE3D,32:0xC0B039,38:0xD16B32,42:0xD33D34,45:0xEA387B,
            49:0xCD50C9,56:0xA63DF6,60:0xA274F7,62:0x6773F6}
+
+
+# What smart_fields and recorded_path read from djmdContent.
+SMART_COLUMNS = {'ID', 'rb_local_deleted', 'OrgFolderPath', 'FolderPath', 'rb_LocalFolderPath', 'ArtistID', 'AlbumID',
+                 'OrgArtistID', 'ComposerID', 'RemixerID', 'GenreID', 'LabelID', 'KeyID', 'Title', 'FileNameL',
+                 'Commnt', 'ColorID', 'BPM', 'Rating', 'ReleaseYear', 'DJPlayCount', 'Length', 'StockDate',
+                 'created_at', 'ReleaseDate'}
 
 
 def cue_slot(kind):
@@ -58,14 +66,11 @@ def rows(conn, table, content_ids=None):
             if not dict(r).get('rb_local_deleted')]
 
 
-def playlist_rows(conn, include_managed=False):
+def playlist_rows(conn):
     playlists = rows(conn, 'djmdPlaylist')
-    if include_managed:
-        return [r for r in playlists if str(r['ID']) not in {'100000', '200000'}
-                and r.get('Attribute') is not None]
     exported = {str(r['ID']) for r in playlists
                 if re.fullmatch(r'(?:Serato Sync(?: · \d{4}-\d{2}-\d{2}(?: \d{6})?)?'
-                                r'|Collection Sync · \d{4}-\d{2}-\d{2}(?: \d{6})?)(?: \(\d+\))?',
+                                r'|(?:Collection Sync|Cloud9Music) · \d{4}-\d{2}-\d{2}(?: \d{6})?)(?: \(\d+\))?',
                                 (r.get('Name') or '').strip(), re.IGNORECASE)}
     while descendants := {str(r['ID']) for r in playlists
                           if str(r.get('ParentID')) in exported and str(r['ID']) not in exported}:
@@ -84,7 +89,8 @@ def playlist_catalog(snapshot_path):
     try:
         if not conn.execute("select 1 from sqlite_master where type='table' and name='djmdPlaylist'").fetchone():
             raise SyncError('Unsupported rekordbox schema')
-        return playlist_choices(playlist_rows(conn))
+        playlists = playlist_rows(conn)
+        return with_song_counts(playlist_choices(playlists), playlist_song_counts(conn, playlists))
     finally:
         conn.close()
 
@@ -124,30 +130,137 @@ def compile_smart(xml):
     return logic, conditions
 
 
+def comparable(prop, value):
+    if prop == 'myTag':
+        return tuple(value or ())
+    if prop in ('bpm', 'counter', 'rating', 'duration', 'year'):
+        return float(value or 0)
+    return str(value).casefold()
+
+
+@lru_cache(maxsize=1024)
+def rule_test(prop, op, left, right):
+    """The check one condition makes on a comparable value."""
+    if prop == 'myTag':
+        wanted = str(int(left) % (2**32))
+        if op not in (8, 9): raise SyncError('Unsupported My Tag comparison')
+        return (lambda value: wanted in value) if op == 8 else (lambda value: wanted not in value)
+    left, right = comparable(prop, left), comparable(prop, right)
+    if op == 1: return lambda value: value == left
+    if op == 2: return lambda value: value != left
+    if op in (3, 6): return lambda value: value > left
+    if op in (4, 7): return lambda value: value < left
+    if op == 5: return lambda value: left <= value <= right
+    if op == 8: return lambda value: left in value
+    if op == 9: return lambda value: left not in value
+    if op == 10: return lambda value: value.startswith(left)
+    return lambda value: value.endswith(left)
+
+
 def matches(compiled, data):
-    result=[]
-    for p,op,left,right in compiled[1]:
-        value=data.get(p)
-        if p=='myTag':
-            wanted=str(int(left) % (2**32)); hit=wanted in (value or [])
-            if op not in (8,9): raise SyncError('Unsupported My Tag comparison')
-            result.append(hit if op==8 else not hit);continue
-        if value is None: result.append(False);continue
-        if p in ('bpm','counter','rating','duration','year'):
-            value=float(value or 0);left=float(left or 0);right=float(right or 0)
+    result = []
+    for prop, op, left, right in compiled[1]:
+        value = data.get(prop)
+        if value is None and prop != 'myTag':
+            result.append(False)
         else:
-            value=str(value).casefold();left=str(left).casefold();right=str(right).casefold()
-        if op==1: hit=value==left
-        elif op==2: hit=value!=left
-        elif op in (3,6): hit=value>left
-        elif op in (4,7): hit=value<left
-        elif op==5: hit=left<=value<=right
-        elif op==8: hit=left in value
-        elif op==9: hit=left not in value
-        elif op==10: hit=value.startswith(left)
-        else: hit=value.endswith(left)
-        result.append(hit)
-    return all(result) if compiled[0]==1 else any(result)
+            result.append(rule_test(prop, op, left, right)(comparable(prop, value)))
+    return all(result) if compiled[0] == 1 else any(result)
+
+
+def smart_fields(name, my_tags):
+    """How to read each property an intelligent playlist can test from a djmdContent row."""
+    def artist_of_album(row):
+        return name('djmdArtist', name('djmdAlbum', row.get('AlbumID'), 'AlbumArtistID'))
+    return {
+        'artist': lambda r: name('djmdArtist', r.get('ArtistID')),
+        'album': lambda r: name('djmdAlbum', r.get('AlbumID')), 'albumArtist': artist_of_album,
+        'originalArtist': lambda r: name('djmdArtist', r.get('OrgArtistID')),
+        'producer': lambda r: name('djmdArtist', r.get('ComposerID')),
+        'remixedBy': lambda r: name('djmdArtist', r.get('RemixerID')),
+        'genre': lambda r: name('djmdGenre', r.get('GenreID')), 'label': lambda r: name('djmdLabel', r.get('LabelID')),
+        'key': lambda r: name('djmdKey', r.get('KeyID'), 'ScaleName'),
+        'name': lambda r: r.get('Title') or Path(recorded_path(r)).stem, 'fileName': lambda r: r.get('FileNameL'),
+        'comments': lambda r: r.get('Commnt') or '', 'grouping': lambda r: r.get('ColorID'),
+        'bpm': lambda r: r.get('BPM'), 'rating': lambda r: r.get('Rating'), 'year': lambda r: r.get('ReleaseYear'),
+        'counter': lambda r: r.get('DJPlayCount') or 0, 'duration': lambda r: r.get('Length') or 0,
+        'stockDate': lambda r: r.get('StockDate'), 'dateCreated': lambda r: r.get('created_at'),
+        'dateReleased': lambda r: r.get('ReleaseDate'), 'myTag': lambda r: my_tags.get(str(r['ID']), [])}
+
+
+def recorded_path(row):
+    return next((row.get(k) for k in ('OrgFolderPath', 'FolderPath', 'rb_LocalFolderPath') if row.get(k)), '')
+
+
+def lookup_names(conn):
+    lookups = {table: {str(r['ID']): r for r in rows(conn, table)}
+               for table in ('djmdArtist', 'djmdAlbum', 'djmdGenre', 'djmdKey', 'djmdLabel')}
+
+    def name(table, key, field='Name'):
+        return lookups[table].get(str(key), {}).get(field, '') or ''
+    return lookups, name
+
+
+def song_tags(conn):
+    tags = {}
+    for r in rows(conn, 'djmdSongMyTag'):
+        tags.setdefault(str(r['ContentID']), []).append(str(r['MyTagID']))
+    return tags
+
+
+def playlist_song_counts(conn, playlists):
+    """How many songs a sync would find in each playlist, by id. None when an intelligent one can't be worked out."""
+    counts = {}
+    columns = {table: {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+               for table in ('djmdContent', 'djmdSongPlaylist')}
+    if all(columns.values()):
+        kept = {table: 'not coalesce(rb_local_deleted, 0)' if 'rb_local_deleted' in names else '1'
+                for table, names in columns.items()}
+        for ident, songs in conn.execute(f'''select PlaylistID, count(*) from djmdSongPlaylist
+                where {kept["djmdSongPlaylist"]} and ContentID in (select ID from djmdContent
+                where {kept["djmdContent"]}) group by PlaylistID'''):
+            counts[str(ident)] = songs
+    return {**counts, **smart_song_counts(conn, [r for r in playlists if r['Attribute'] == 4], columns['djmdContent'])}
+
+
+def smart_song_counts(conn, playlists, columns):
+    counts, queries = {}, {}
+    for r in playlists:
+        try:
+            queries[str(r['ID'])] = compile_smart(r.get('SmartList') or '')
+        except Exception:
+            counts[str(r['ID'])] = None
+    if not queries or not columns:
+        return {**counts, **dict.fromkeys(queries, 0)}
+    fields = smart_fields(lookup_names(conn)[1], song_tags(conn))
+    wanted = sorted(SMART_COLUMNS & columns)
+    songs = [r for r in map(dict, conn.execute(f'select {",".join(wanted)} from djmdContent'))
+             if not r.get('rb_local_deleted') and recorded_path(r)]
+    # Many songs share a value, so each rule is tested once for each value and not once for each song.
+    values = {}
+
+    def grouped(prop):
+        if prop not in values:
+            read, held = fields.get(prop, lambda r: None), {}
+            for index, r in enumerate(songs):
+                value = read(r)
+                if value is not None:
+                    held.setdefault(comparable(prop, value), []).append(index)
+            values[prop] = held
+        return values[prop]
+
+    def found(prop, *rule):
+        held = grouped(prop)
+        test = rule_test(prop, *rule) if held else None
+        return {index for value, indexes in held.items() if test(value) for index in indexes}
+
+    for ident, (logic, conditions) in queries.items():
+        try:
+            hits = [found(*condition) for condition in conditions]
+            counts[ident] = len(set.intersection(*hits) if logic == 1 else set.union(*hits))
+        except Exception:
+            counts[ident] = None
+    return counts
 
 
 def smart_matches(xml, data):
@@ -174,7 +287,7 @@ def dropbox_roots():
 
 
 def _placeholder_message(path):
-    return f'In the cloud, not downloaded. Make this file available offline in Dropbox, then run again: {path}'
+    return f'In the cloud, not on this Mac. Make this file available offline, then check again: {path}'
 
 
 def resolve_music(row, cloud_roots=None, warn=None):
@@ -278,31 +391,19 @@ def my_tag_paths(conn):
     return paths
 
 
-class _QuietLibrary:
-    def warn(self, *args, **kwargs): pass
-
-
-_QUIET = _QuietLibrary()
-
-
-def import_track_labels(track, color_id, colors, assignments, paths, library):
+def import_track_labels(track, color_id, colors, assignments, paths):
     if color_id and str(color_id) != '0':
         try:
             track.color = metadata_label(colors.get(str(color_id)))
             track.color_rgb = REKORDBOX_COLORS.get(track.color, '')
         except SyncError:
-            library.warn('track_color', 'The source track color has no usable label.', track.id)
-    unique = dict.fromkeys(paths.get(key) for key in assignments)
-    missing = None in unique
-    unique.pop(None, None)
-    if missing or len(unique) > MY_TAG_COUNT_LIMIT:
-        library.warn('my_tag', 'Some source My Tag assignments could not be imported.', track.id)
+            pass
+    unique = dict.fromkeys(paths[key] for key in assignments if key in paths)
     track.my_tags = [list(path) for path in list(unique)[:MY_TAG_COUNT_LIMIT]]
 
 
 def read_library(path, workdir, analysis=True, progress=lambda text: None, check_cancel=lambda: None,
-                 selected=None, excluded=(), track_ids=None, mode=None, *, full_inventory=False,
-                 include_all_tracks=None):
+                 selected=None, excluded=(), track_ids=None, mode=None, *, include_all_tracks=None):
     path=Path(path).expanduser().resolve(); workdir=Path(workdir); workdir.mkdir(parents=True,exist_ok=True)
     lib=Library(); progress('Reading a private rekordbox snapshot…')
     lib.source_fingerprint=snapshot(path,workdir/'rekordbox.db')
@@ -321,7 +422,7 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
                 raise SyncError('Unsupported rekordbox schema: missing content location columns')
         track_mode = track_ids is not None and mode != 'library'
         manual_ids = []
-        playlists = [] if track_mode else playlist_rows(c, include_managed=full_inventory)
+        playlists = [] if track_mode else playlist_rows(c)
         lib.choices = playlist_choices(playlists)
         filter_playlists = not track_mode and (selected is not None or bool(excluded))
         included, tracks_included = selected_branches(
@@ -329,11 +430,9 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
         ) if filter_playlists else (None, None)
         # Explicitly unchecked means playlist members only, even with every playlist selected.
         scoped = track_mode or include_all_tracks is False or (filter_playlists and not include_all_tracks)
-        lookups={t:{str(r['ID']):r for r in rows(c,t)}
-                 for t in ('djmdArtist','djmdAlbum','djmdGenre','djmdKey','djmdLabel')}
-        def name(table, key, field='Name'): return lookups[table].get(str(key),{}).get(field,'') or ''
-        mytags={}
-        for r in rows(c,'djmdSongMyTag'): mytags.setdefault(str(r['ContentID']),[]).append(str(r['MyTagID']))
+        lookups, name = lookup_names(c)
+        mytags = song_tags(c)
+        fields = smart_fields(name, mytags)
         colors = {str(r['ID']): r.get('Commnt') for r in rows(c, 'djmdColor')}
         tag_paths = my_tag_paths(c)
         smartdata={}
@@ -368,9 +467,9 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
                 music, availability = classify_music(r, roots, lambda code, message: lib.warn(code, message, ident))
                 if not music:
                     lib.warn('no_path','Source record has no local music path',ident)
-                    if not full_inventory: continue
+                    continue
             else:
-                music = next((r.get(k) for k in ('OrgFolderPath','FolderPath','rb_LocalFolderPath') if r.get(k)), '')
+                music = recorded_path(r)
                 availability = ''
             tr=Track(ident,music,title=r.get('Title') or Path(music).stem,
                 artist=name('djmdArtist',r.get('ArtistID')),album=name('djmdAlbum',r.get('AlbumID')),
@@ -381,10 +480,7 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
                 release_date=canonical_date(r.get('ReleaseDate')) or '',
                 duration=r.get('Length') or 0,rating=min(1,max(0,(r.get('Rating') or 0)/255)),
                 play_count=r.get('DJPlayCount') or 0,availability=availability)
-            if full_inventory:
-                tr.filename = r.get('FileNameL') or ''
-            import_track_labels(tr, r.get('ColorID'), colors, mytags.get(ident, []), tag_paths,
-                                lib if full_inventory else _QUIET)
+            import_track_labels(tr, r.get('ColorID'), colors, mytags.get(ident, []), tag_paths)
             tr.track_number = str(r['TrackNo']) if isinstance(r.get('TrackNo'), int) and r['TrackNo'] > 0 else ''
             tr.disc_number = str(r['DiscNo']) if isinstance(r.get('DiscNo'), int) and r['DiscNo'] > 0 else ''
             tr.source_added = canonical_date(str(r.get('StockDate') or '')[:10]) or ''
@@ -414,14 +510,7 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
                     lib.warn('analysis_path','Analysis path is unavailable or outside the approved analysis folder; '
                              'existing Serato grid will be preserved.',ident)
             lib.tracks[ident]=tr
-            album_artist=lookups['djmdAlbum'].get(str(r.get('AlbumID')),{}).get('AlbumArtistID')
-            smartdata[ident]={'artist':tr.artist,'album':tr.album,'genre':tr.genre,'name':tr.title,
-                'bpm':r.get('BPM'),'comments':tr.comments,'counter':tr.play_count,'key':tr.key,
-                'label':tr.label,'rating':r.get('Rating'),'year':r.get('ReleaseYear'),'duration':tr.duration,
-                'stockDate':r.get('StockDate'),'dateCreated':r.get('created_at'),'dateReleased':r.get('ReleaseDate'),
-                'fileName':r.get('FileNameL'),'myTag':mytags.get(ident,[]),'grouping':r.get('ColorID'),
-                'producer':tr.composer,'remixedBy':tr.remixer,'originalArtist':name('djmdArtist',r.get('OrgArtistID')),
-                'albumArtist':name('djmdArtist',album_artist)}
+            smartdata[ident] = {**{field: read(r) for field, read in fields.items()}, 'name': tr.title}
         for r in playlists:
             check_cancel()
             ident=str(r['ID']); attr=r.get('Attribute')
@@ -432,22 +521,12 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
                 lib.playlists.append(pl)
                 continue
             if attr==4:
-                cached = []
-                if full_inventory:
-                    pl.native_rules = {'source': 'rekordbox', 'format': 'xml', 'rules': r.get('SmartList') or ''}
-                    cached = [tid for _, tid in sorted(memberships.get(ident, []), key=lambda item: item[0])]
                 try:
                     query=compile_smart(r.get('SmartList') or '')
-                    pl.tracks=cached or [tid for tid,data in smartdata.items() if matches(query,data)]
-                    lib.warn('smart_snapshot',
-                             f'“{pl.name}” imported as a membership snapshot; native rules are retained.'
-                             if full_inventory else f'“{pl.name}” becomes a regular crate, refreshed each sync.')
+                    pl.tracks=[tid for tid,data in smartdata.items() if matches(query,data)]
+                    lib.warn('smart_snapshot', f'“{pl.name}” becomes a regular crate, refreshed each sync.')
                 except Exception as e:
-                    if not full_inventory:
-                        raise SyncError(f'Cannot evaluate intelligent playlist “{pl.name}”: {e}') from e
-                    pl.tracks = cached
-                    lib.warn('smart_snapshot',
-                             f'“{pl.name}” uses stored membership because its native rules are unsupported: {e}')
+                    raise SyncError(f'Cannot evaluate intelligent playlist “{pl.name}”: {e}') from e
             else: pl.tracks=[tid for _,tid in sorted(memberships.get(ident,[]))]
             lib.playlists.append(pl)
         if track_mode or (selected == [] and not include_all_tracks):
@@ -500,13 +579,14 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
                     lib.warn('missing_file','This track is on another cloud service (for example Google Drive), '
                              f'which Cloud9Music cannot read: {tr.path}',tr.id)
                 elif tr.availability != 'not_downloaded':
-                    lib.warn('missing_file',f'Music file unavailable: {tr.path}',tr.id)
+                    lib.warn('missing_file',"Cloud9Music can't find this song on this Mac. Put the file back, "
+                             f'then check again: {tr.path}',tr.id)
                 continue
             if not tr.analysis_path or not available(tr.analysis_path):
                 lib.warn('missing_grid','No local analysis file; existing Serato beatgrid will be preserved.',tr.id)
                 continue
             if cloud_only(os.stat(tr.analysis_path)):
-                lib.warn('missing_grid','The analysis file is in the cloud, not downloaded; '
+                lib.warn('missing_grid','The analysis file is in the cloud, not on this Mac; '
                          'existing Serato beatgrid will be preserved.',tr.id)
                 continue
             grid_present = False
@@ -523,9 +603,7 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
                     raise SyncError('Source grid exceeds the 100,000 beat limit.')
                 beats=[(b.time/1000,int(b.beat),b.tempo/100) for b in tag.content.entries]
                 encoded=beatgrid(beats)
-                if encoded:
-                    tr.grid=base64.b64encode(encoded).decode()
-                    if full_inventory: tr.beats=beats
+                if encoded: tr.grid=base64.b64encode(encoded).decode()
             except Exception as e:
                 if grid_present: tr.grid_state = 'unsupported'
                 lib.warn('grid_read',f'Grid preserved in Serato: {type(e).__name__}: {str(e)[:120]}',tr.id)

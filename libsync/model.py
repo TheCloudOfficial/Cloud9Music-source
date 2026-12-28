@@ -116,6 +116,19 @@ def selected_branches(choices, selected, excluded=(), allow_empty=False):
     return included, tracks_included
 
 
+def with_song_counts(choices, counts):
+    """Add 'songs' to each row: its own songs and those of everything inside it. None means it can't be counted."""
+    parents = {row['id']: row['parent'] for row in choices}
+    totals = dict.fromkeys(parents, 0)
+    for ident in parents:
+        current, seen = ident, set()
+        while current in parents and current not in seen:
+            totals[current] += counts.get(ident, 0) or 0
+            seen.add(current)
+            current = parents[current]
+    return [{**row, 'songs': None if counts.get(row['id'], 0) is None else totals[row['id']]} for row in choices]
+
+
 @dataclass
 class Cue:
     start: int

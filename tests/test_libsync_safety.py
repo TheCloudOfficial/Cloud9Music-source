@@ -109,6 +109,8 @@ class Snapshots(Temp):
         self.assertEqual(safety.digest(self.tmp / 'copy' / 'root.sqlite'), safety.digest(source))
         with self.assertRaisesRegex(safety.SyncError, 'differ'):
             safety.snapshot(source, source)
+        with self.assertRaisesRegex(safety.SyncError, "can't find .*gone.db. Open the DJ app once, quit it"):
+            safety.snapshot(self.tmp / 'gone.db', self.tmp / 'copy' / 'gone.db')
 
     def test_atomic_json_and_durable_replace(self):
         target = self.tmp / 'state' / 'journal.json'
@@ -153,6 +155,20 @@ class CloudFiles(Temp):
             self.assertFalse(safety.available(song))
 
 
+class FullDisks(Temp):
+    def test_the_disk_that_is_full_is_named(self):
+        full = OSError(28, 'No space left on device')
+        self.assertEqual(str(safety.plain_error(full, self.tmp / 'song.wav')),
+                         "This Mac's disk is full. Free some space on it, then try again.")
+        with mock.patch.object(safety.os.path, 'ismount', lambda path: str(path) == '/Volumes/GIG'):
+            self.assertEqual(str(safety.plain_error(full, '/Volumes/GIG/Music/song.wav')),
+                             'The disk “GIG” is full. Free some space on it, then try again.')
+
+    def test_other_errors_stay_as_they_are(self):
+        for error in (OSError(5, 'failed'), safety.SyncError('no'), ValueError()):
+            self.assertIs(safety.plain_error(error, self.tmp), error)
+
+
 class RunningApps(unittest.TestCase):
     def test_dj_executables_are_found_without_reading_process_arguments(self):
         listing = ('/Applications/Serato DJ Pro.app/Contents/MacOS/Serato DJ Pro\n'
@@ -160,8 +176,14 @@ class RunningApps(unittest.TestCase):
                    '/Applications/rekordbox 7/rekordboxAgent.app/Contents/MacOS/rekordboxAgent\n'
                    '/usr/bin/something-else\n')
         with mock.patch.object(safety.subprocess, 'run', return_value=SimpleNamespace(stdout=listing)):
-            self.assertEqual(safety.running_dj_apps(), ['Serato DJ Pro', 'rekordbox', 'rekordboxAgent'])
-            with self.assertRaisesRegex(safety.SyncError, 'Quit these apps'):
+            self.assertEqual(safety.running_dj_apps(), ['Serato DJ Pro', 'rekordbox'])
+            with self.assertRaisesRegex(safety.SyncError, 'Quit Serato DJ Pro and rekordbox first, then try again.'):
+                safety.require_apps_closed()
+
+    def test_the_rekordbox_helper_alone_still_blocks_and_is_called_rekordbox(self):
+        listing = '/Applications/rekordbox 7/rekordboxAgent.app/Contents/MacOS/rekordboxAgent\n'
+        with mock.patch.object(safety.subprocess, 'run', return_value=SimpleNamespace(stdout=listing)):
+            with self.assertRaisesRegex(safety.SyncError, '^Quit rekordbox first, then try again.$'):
                 safety.require_apps_closed()
 
     def test_a_failed_process_check_blocks_writes(self):

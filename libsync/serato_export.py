@@ -8,13 +8,14 @@ from collections import defaultdict
 from pathlib import Path
 
 from .model import (REKORDBOX_COLORS, Library, Playlist, Track, nearest_rekordbox_color, selected_branches,
-                    selected_tracks, serato_color_rgb, serato_date)
+                    selected_tracks, serato_color_rgb, serato_date, with_song_counts)
 from .safety import SyncError, cloud_only, file_stamp
 from .serato_library import check_integrity, track_path, validate
 from .tags import SUPPORTED, decode_markers, read_tags
 
 INVALID_XML = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]')
 FORWARD_FOLDER = re.compile(r'Rekordbox Sync(?: · \d{4}-\d{2}-\d{2})?(?: \[__root__\]| \(\d+\))?', re.IGNORECASE)
+CLOUD_MESSAGE = 'In the cloud, not on this Mac. Download the file to this Mac, then check again: {path}'
 
 
 def clean(text):
@@ -141,7 +142,12 @@ def crate_catalog(snapshot_path, managed_ids, check_cancel):
     conn.row_factory = sqlite3.Row
     try:
         conn.execute('pragma query_only=ON')
-        return crate_tree(conn, managed_ids, check_cancel)[-1]
+        space, *_, choices = crate_tree(conn, managed_ids, check_cancel)
+        return with_song_counts(choices, {str(crate): songs for crate, songs in conn.execute('''
+            select ca.container_id, count(*) from container_asset ca
+            join space_asset sa on sa.id=ca.space_asset_id
+            join asset a on a.id=sa.asset_id
+            where sa.space_id=? and a.type='audio' group by ca.container_id''', (space,))})
     finally:
         conn.close()
 
@@ -224,13 +230,18 @@ def make_export(snapshot_path, sync_date, managed_ids, check_cancel, selected=No
             return track_ids[ident]
         track_ids[ident] = None
         path = track_path(asset['portable_id'], library_path or snapshot_path)
+        in_cloud = False
         try:
             info = path.stat()
-            stamp = file_stamp(path) if path.is_file() and info.st_size and not cloud_only(info) else None
+            in_cloud = path.is_file() and cloud_only(info)
+            stamp = file_stamp(path) if path.is_file() and info.st_size and not in_cloud else None
         except OSError:
             stamp = None
         if asset['type'] != 'audio' or not stamp or path.suffix.lower() not in SUPPORTED:
-            warning('reverse_skipped', f'Unavailable or unsupported Serato DJ file: {path}', ident, path)
+            if in_cloud:
+                warning('cloud_placeholder', CLOUD_MESSAGE.format(path=path), ident, path)
+            else:
+                warning('reverse_skipped', f'Unavailable or unsupported Serato DJ file: {path}', ident, path)
             omitted.add(ident)
             return None
         key = str(path.resolve())

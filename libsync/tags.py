@@ -1,21 +1,29 @@
 """Serato marker codecs."""
 import base64
+import errno
 import math
 import os
+import stat
 import struct
 from pathlib import Path
+from uuid import uuid4
+from mutagen import MutagenError
 from mutagen.id3 import ID3, GEOB, ID3NoHeaderError
 from mutagen.wave import WAVE
 from mutagen.aiff import AIFF
 from mutagen.flac import FLAC
 from mutagen.mp4 import MP4, MP4FreeForm, AtomDataType
 from .model import effective_color_rgb
-from .safety import SyncError, file_stamp, stat_stamp
+from .safety import (SyncError, clone_file, cloud_only, discard_copy, durable_replace, file_stamp, plain_error,
+                     stat_stamp)
 
 NAMES=('Serato Markers2','Serato Markers_','Serato BeatGrid','Serato Tempo Map')
 MP4_NAMES={'Serato Markers2':'markersv2','Serato Markers_':'markers','Serato BeatGrid':'beatgrid'}
 FLAC_NAMES={'Serato Markers2':'SERATO_MARKERS_V2','Serato Markers_':'SERATO_MARKERS',
             'Serato BeatGrid':'SERATO_BEATGRID'}
+# From <sys/unistd.h>, for access(2). os.W_OK can't ask whether a file may be deleted.
+READ_OK,WRITE_OK,DELETE_OK=1<<9,1<<10,1<<12
+READ_DETAILS_OK=1<<15|1<<17|1<<19
 SUPPORTED={'.mp3','.aif','.aiff','.wav','.wave','.flac','.m4a','.mp4'}
 
 
@@ -42,6 +50,14 @@ def decode_markers(payload):
         if pos+size>len(data): raise SyncError('Truncated marker data')
         entries.append((kind,data[pos:pos+size]));pos+=size
     return entries
+
+
+def cue_entries(tags):
+    """The cues and loops held in a file's Serato tags, from the older tag when only that one exists."""
+    if tags.get('Serato Markers2'):
+        return [entry for entry in decode_markers(tags['Serato Markers2']) if entry[0] in ('CUE','LOOP')]
+    legacy=tags.get('Serato Markers_',b'')
+    return [legacy[at:at+22] for at in range(6,len(legacy)-21,22) if legacy[at]==0]
 
 
 def encode_markers(entries):
@@ -298,18 +314,70 @@ def _write_tags(path, values):
     if read_tags(path)!=values: raise SyncError(f'Tag verification failed: {path}')
 
 
-def write_tags(path, values, expected_stamp=None):
-    expected=expected_stamp if expected_stamp is not None else file_stamp(path)
-    with open(path,'r+b') as handle:
-        if stat_stamp(os.fstat(handle.fileno()))!=expected or file_stamp(path)!=expected:
-            raise SyncError(f'Music changed before tag write: {path}')
-        _write_tags(handle,values)
-        handle.flush();os.fsync(handle.fileno())
-        current=file_stamp(path)
-        opened=stat_stamp(os.fstat(handle.fileno()))
-        if current is None or (current['inode'],current['device'])!=(opened['inode'],opened['device']):
-            raise SyncError(f'Music changed during tag write: {path}')
+NOT_ALLOWED = ("Cloud9Music isn't allowed to change this song: {}. In Finder, check Sharing & Permissions for the song "
+               'and its folder')
 
 
-def restore_tags(path, original):
-    write_tags(path,original)
+class SongChanged(SyncError):
+    pass
+
+
+def song_copy(song, name):
+    """The temporary copy beside a song. Dropbox ignores files whose names start with ".~"."""
+    return song.with_name(f'.~c9-{name}{song.suffix}')
+
+
+def write_problem(path):
+    """What stops write_tags from replacing this song, and the first step to fix it. None when nothing does."""
+    song = Path(path).resolve()
+    try:
+        for kind, item in (('song', song), ('folder', song.parent)):
+            if getattr(item.stat(), 'st_flags', 0) & (stat.UF_IMMUTABLE | stat.SF_IMMUTABLE):
+                return f'This {kind} is locked: {item}. In Finder, choose File > Get Info and turn off Locked'
+    except OSError:
+        return NOT_ALLOWED.format(path)
+    if (os.access(song, READ_OK | WRITE_OK | DELETE_OK | READ_DETAILS_OK)
+            and os.access(song.parent, READ_OK | WRITE_OK)):
+        return None
+    return NOT_ALLOWED.format(path)
+
+
+def write_tags(path, values, expected_stamp=None, *, copy=None, before_replace=lambda: None):
+    """Write the tags to a copy, then put the copy in the song's place, so a crash can't damage the song.
+
+    The song keeps its Finder tags, access list and creation date. Hard links to it keep the old tags.
+    """
+    song = Path(path).resolve()
+    copy = copy or song_copy(song, uuid4().hex)
+    info = song.stat() if song.exists() else None
+    expected = expected_stamp or (info and stat_stamp(info))
+    if info is None or stat_stamp(info) != expected:
+        raise SongChanged(f'This song changed before its cues were written: {path}.')
+    if cloud_only(info):
+        raise SyncError(f'This song is in the cloud, not on this Mac: {path}. Download it to this Mac, then try again.')
+    if problem := write_problem(song):
+        raise SyncError(f'{problem}, then try again.')
+    try:
+        discard_copy(copy)
+        clone_file(song, copy)
+        with open(copy, 'r+b') as handle:
+            _write_tags(handle, values)
+            handle.flush()
+            os.fsync(handle.fileno())
+        before_replace()
+        if file_stamp(song) != expected:
+            raise SongChanged(f'This song changed while its cues were being written: {path}.')
+        durable_replace(copy, song)
+    except (OSError, MutagenError) as error:
+        if isinstance(error, PermissionError) or getattr(error, 'errno', None) == errno.EROFS:
+            raise SyncError(f'{NOT_ALLOWED.format(path)}, then try again.') from error
+        plain = plain_error(error, song)
+        if plain is error:
+            raise
+        raise plain from error
+    finally:
+        discard_copy(copy)
+
+
+def restore_tags(path, original, expected_stamp=None, **options):
+    write_tags(path, original, expected_stamp, **options)

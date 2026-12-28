@@ -182,9 +182,10 @@ class SeratoToXml(SeratoCase):
         before = fingerprint(self.db)
         with mock.patch.object(serato_export, 'read_tags', side_effect=AssertionError('catalog read audio')):
             choices = crate_catalog(self.db, {6}, no_check)
-        self.assertEqual(choices, [{'id': '2', 'parent': '1', 'name': 'Sets', 'folder': True},
-                                   {'id': '3', 'parent': '2', 'name': 'Tonight', 'folder': False}])
-        self.assertEqual(make_export(self.db, '2026-11-22', {6}, no_check)[-1], choices)
+        self.assertEqual(choices, [{'id': '2', 'parent': '1', 'name': 'Sets', 'folder': True, 'songs': 0},
+                                   {'id': '3', 'parent': '2', 'name': 'Tonight', 'folder': False, 'songs': 0}])
+        self.assertEqual([{**row, 'songs': 0} for row in make_export(self.db, '2026-11-22', {6}, no_check)[-1]],
+                         choices)
         self.assertEqual(fingerprint(self.db), before)
 
     def test_uses_cached_tags_and_rechecks_media(self):
@@ -389,8 +390,10 @@ class LibraryToXml(Temp):
     def test_cloud_only_file_is_left_out(self):
         library = Library(tracks={'a': Track('a', str(self.song('a.wav')))})
         with mock.patch('libsync.xml_export.cloud_only', return_value=True):
-            _, _, _, _, media, skipped, _ = make_library_export(library, '2026-11-25', no_check)
+            _, _, _, warnings, media, skipped, _ = make_library_export(library, '2026-11-25', no_check)
         self.assertEqual((media, skipped), ({}, 1))
+        self.assertEqual([w['code'] for w in warnings], ['cloud_placeholder'])
+        self.assertTrue(warnings[0]['message'].startswith('In the cloud, not on this Mac'))
 
     def test_rejects_hierarchy_cycles(self):
         library = Library(playlists=[Playlist('a', 'A', 'b'), Playlist('b', 'B', 'a')])
@@ -541,6 +544,15 @@ class Playlists(Temp):
         write_playlists(library, self.out)
         self.assertEqual(self.files(), ['Set (2).m3u8', 'Set.m3u8'])
         self.assertEqual((self.out / 'Set.m3u8').read_bytes(), first)
+
+    def test_a_folder_that_cannot_be_written_is_explained(self):
+        locked, taken = self.tmp / 'locked', self.song('taken')
+        locked.mkdir(mode=0o500)
+        for folder in (locked, locked / 'new', taken):
+            with self.subTest(folder=folder), self.assertRaises(SyncError) as caught:
+                write_playlists(self.library(Playlist('p', 'Set', tracks=['a'])), folder)
+            self.assertIn(f"couldn't save the playlist files in {folder} (", str(caught.exception))
+            self.assertIn('Choose another folder, then try again.', str(caught.exception))
 
     def test_names_differing_only_in_case_get_their_own_files(self):
         write_playlists(self.library(Playlist('p', 'Set', tracks=['a']), Playlist('q', 'set', tracks=['b'])),

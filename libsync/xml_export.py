@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .model import Library, canonical_date, effective_color_rgb
 from .safety import SyncError, cloud_only, file_stamp
-from .serato_export import append_grid, clean, field_attributes
+from .serato_export import CLOUD_MESSAGE, append_grid, clean, field_attributes
 from .tags import SUPPORTED, beatgrid
 
 
@@ -33,15 +33,20 @@ def make_library_export(library: Library, folder_date: str, check_cancel, *, app
         identifiers[ident] = None
         track = library.tracks.get(ident)
         path = Path(track.path).expanduser() if track and track.path else None
+        in_cloud = False
         try:
             info = path.stat() if path is not None and path.is_absolute() else None
-            stamp = file_stamp(path) if info and path.is_file() and info.st_size and not cloud_only(info) else None
+            in_cloud = bool(info and path.is_file() and cloud_only(info))
+            stamp = file_stamp(path) if info and path.is_file() and info.st_size and not in_cloud else None
         except OSError:
             stamp = None
         if not stamp or path.suffix.lower() not in SUPPORTED:
             omitted.add(ident)
-            warn('collection_skipped',
-                 f'Unavailable or unsupported music file: {track.path if track else ident}', ident)
+            if in_cloud:
+                warn('cloud_placeholder', CLOUD_MESSAGE.format(path=path), ident)
+            else:
+                warn('collection_skipped',
+                     f'Unavailable or unsupported music file: {track.path if track else ident}', ident)
             return None
         canonical = str(path.resolve())
         if canonical in paths:

@@ -1,4 +1,6 @@
 from contextlib import contextmanager
+import ctypes
+import errno
 import fcntl
 import hashlib
 from itertools import chain
@@ -6,17 +8,41 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import tempfile
 import subprocess
 import threading
 
 
+# copyfile(3): the data, access list, flags and extended attributes such as Finder tags.
+COPYFILE_ALL = 0xF
+COPYFILE_CLONE = 1 << 24
+ATTR_BIT_MAP_COUNT = 5
+ATTR_CMN_CRTIME = 0x200
+
+
 class SyncError(Exception):
-    pass
+    # True when restore(keep_changes=True) gets past this problem.
+    can_keep = False
+    # What that would leave: {'kind', 'path', 'message'} for each song, the library or the crate record.
+    kept = ()
+
+
+def keepable(message, kept=()):
+    error = SyncError(message)
+    error.can_keep, error.kept = True, kept
+    return error
 
 
 class OperationCancelled(SyncError):
     pass
+
+
+class CratesChanged(SyncError):
+    """Saved crates can't be updated safely. Syncing to new crates still works."""
+    def __init__(self):
+        super().__init__('Crates that Cloud9Music made in Serato DJ were changed or removed since the last sync, so '
+                         'nothing was written. Sync to new crates instead. The ones you have now stay as they are.')
 
 
 def file_stamp(path):
@@ -33,13 +59,21 @@ def stat_stamp(info):
             'inode': info.st_ino, 'device': info.st_dev}
 
 
+def same_file(saved, current):
+    """Compare a stamp from an earlier session. macOS may renumber a drive each time it is connected."""
+    if saved is None or current is None:
+        return saved is current
+    return all(saved[key] == current[key] for key in current if key != 'device')
+
+
 def fingerprint(path):
     return {suffix: file_stamp(str(path) + suffix) for suffix in ('', '-wal', '-shm', '-journal')}
 
 
 def require_no_journals(path):
     if any(Path(str(path) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
-        raise SyncError('Live database sidecar (WAL or journal) exists. Open and quit Serato, then scan again.')
+        raise SyncError("Serato DJ hasn't finished saving its library. "
+                        'Open Serato DJ, quit it, then check the changes again.')
 
 
 def fsync_file(path):
@@ -52,7 +86,7 @@ def snapshot(source, destination):
     if source == destination:
         raise SyncError('Snapshot destination must differ from its source.')
     if not source.is_file():
-        raise SyncError(f'Library does not exist: {source}')
+        raise SyncError(f"Cloud9Music can't find {source}. Open the DJ app once, quit it, then try again.")
     before = fingerprint(source)
     for suffix, stamp in before.items():
         original = Path(str(source) + suffix)
@@ -116,6 +150,49 @@ def durable_replace(source, destination):
     fsync_dir(Path(destination).parent)
 
 
+def clone_file(source, target):
+    """Copy a file with everything macOS keeps about it. On APFS this takes almost no extra space."""
+    system = ctypes.CDLL(None, use_errno=True)
+    copyfile = system.copyfile
+    copyfile.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32)
+    if copyfile(os.fsencode(source), os.fsencode(target), None, COPYFILE_ALL | COPYFILE_CLONE):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(target))
+    created = os.stat(source).st_birthtime
+    if os.stat(target).st_birthtime != created:
+        # Only a clone keeps the creation date. A drive that can't store it is no reason to stop.
+        wanted = struct.pack('=HHIIIII', ATTR_BIT_MAP_COUNT, 0, ATTR_CMN_CRTIME, 0, 0, 0, 0)
+        value = struct.pack('=qq', int(created), int(created % 1 * 10 ** 9))
+        system.setattrlist(os.fsencode(target), wanted, value, ctypes.c_size_t(len(value)), 0)
+
+
+def discard_copy(path):
+    """Remove a temporary copy of a song, also when it took over a lock or an access list that forbids it."""
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        if not path.exists():
+            raise
+        os.chflags(path, 0)
+        subprocess.run(['/bin/chmod', '-N', str(path)], capture_output=True, check=False)
+        path.unlink(missing_ok=True)
+
+
+def plain_error(error, path):
+    """Name the disk when it is full. mutagen wraps the system's error, so look behind it too."""
+    if isinstance(error, SyncError):
+        return error
+    cause = error
+    while cause is not None and getattr(cause, 'errno', None) not in (errno.ENOSPC, errno.EDQUOT):
+        inner = cause.args[0] if cause.args and isinstance(cause.args[0], BaseException) else None
+        cause = inner or cause.__cause__
+    if cause is None:
+        return error
+    mount = next(folder for folder in (Path(path), *Path(path).parents) if os.path.ismount(folder))
+    disk = "This Mac's disk" if mount in (Path('/'), Path('/System/Volumes/Data')) else f'The disk “{mount.name}”'
+    return SyncError(f'{disk} is full. Free some space on it, then try again.')
+
+
 def available(path):
     try: return Path(path).is_file()
     except OSError: return False
@@ -136,13 +213,15 @@ def running_dj_apps():
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         raise SyncError('Could not check running apps. No further writes were attempted; '
                         'retry after closing DJ apps.') from e
-    return sorted({Path(line.strip()).name for line in result.stdout.splitlines()
-                   if Path(line.strip()).name.lower() in names})
+    found = {Path(line.strip()).name for line in result.stdout.splitlines()}
+    # People know rekordbox's background helper only as rekordbox.
+    return sorted({'rekordbox' if name.lower() == 'rekordboxagent' else name
+                   for name in found if name.lower() in names})
 
 
 def require_apps_closed():
     apps = running_dj_apps()
-    if apps: raise SyncError('Quit these apps before applying: ' + ', '.join(apps))
+    if apps: raise SyncError(f'Quit {" and ".join(apps)} first, then try again.')
 
 
 class OperationLock:

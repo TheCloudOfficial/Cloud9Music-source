@@ -24,6 +24,7 @@ from libsync.model import selected_branches  # noqa: E402
 from libsync.rekordbox_library import (classify_music, cue_slot, dropbox_roots, playlist_catalog,  # noqa: E402
                                        read_library, resolve_music, smart_matches)
 from libsync.safety import SyncError, fingerprint, snapshot  # noqa: E402
+from libsync.tags import beatgrid  # noqa: E402
 
 BARE_SCHEMA = '''
     create table djmdContent(ID text, FolderPath text, AnalysisDataPath text);
@@ -191,17 +192,17 @@ class Reader(Temp):
     def test_a_native_grid_keeps_its_quantized_timing(self):
         source, analysis, beats = self.quantized_grid()
         before = analysis.read_bytes()
-        track = read_library(source, self.tmp / 'work', full_inventory=True).tracks['a']
+        track = read_library(source, self.tmp / 'work').tracks['a']
         self.assertEqual(analysis.read_bytes(), before)
-        self.assertEqual(track.beats, [(time / 1000, beat, bpm / 100) for time, beat, bpm in beats])
-        self.assertTrue(base64.b64decode(track.grid))
+        self.assertEqual(base64.b64decode(track.grid),
+                         beatgrid([(time / 1000, beat, bpm / 100) for time, beat, bpm in beats]))
 
     def test_a_grid_over_the_beat_limit_is_left_alone(self):
         source, _, _ = self.quantized_grid()
         with mock.patch('libsync.grid.MAX_SOURCE_BEATS', 16):
-            library = read_library(source, self.tmp / 'work', full_inventory=True)
+            library = read_library(source, self.tmp / 'work')
         track = library.tracks['a']
-        self.assertEqual((track.grid_state, track.grid, track.beats), ('unsupported', '', []))
+        self.assertEqual((track.grid_state, track.grid), ('unsupported', ''))
         self.assertIn('grid_read', warning_codes(library))
 
     def test_analysis_paths_stay_under_the_approved_root(self):
@@ -281,6 +282,8 @@ class Catalog(Temp):
                   ' rb_local_deleted int)')
         records = [('folder', 'root', 'Sets', 1, 1, 0), ('smart', 'folder', 'Smart', 4, 1, 0),
                    ('generated', 'folder', 'Serato Sync · 2026-11-22 185920 (2)', 1, 2, 0),
+                   ('ours', 'root', 'Cloud9Music · 2026-12-18 (2)', 1, 3, 0), ('sent', 'ours', 'Sent', 0, 1, 0),
+                   ('plain', 'root', 'Cloud9Music', 0, 4, 0),
                    ('nested', 'generated', 'Nested', 1, 1, 0), ('hidden', 'nested', 'Imported', -128, 1, 0),
                    ('deleted', 'root', 'Deleted', -128, 2, 1)]
         for encrypted in (False, True):
@@ -295,9 +298,102 @@ class Catalog(Temp):
                 connection.close()
                 before = fingerprint(source)
                 self.assertEqual(playlist_catalog(source), [
-                    {'id': 'folder', 'parent': 'root', 'name': 'Sets', 'folder': True},
-                    {'id': 'smart', 'parent': 'folder', 'name': 'Smart', 'folder': False}])
+                    {'id': 'folder', 'parent': 'root', 'name': 'Sets', 'folder': True, 'songs': 0},
+                    {'id': 'smart', 'parent': 'folder', 'name': 'Smart', 'folder': False, 'songs': None},
+                    {'id': 'plain', 'parent': 'root', 'name': 'Cloud9Music', 'folder': False, 'songs': 0}])
                 self.assertEqual(fingerprint(source), before)
+
+    def test_the_counts_match_what_a_sync_reads(self):
+        text = ('Title', 'FileNameL', 'Commnt', 'ReleaseDate', 'StockDate', 'created_at', 'ArtistID', 'AlbumID',
+                'GenreID', 'KeyID', 'LabelID', 'ComposerID', 'RemixerID', 'OrgArtistID', 'ColorID', 'FolderPath',
+                'OrgFolderPath')
+        numbers = ('BPM', 'Rating', 'ReleaseYear', 'Length', 'DJPlayCount', 'rb_local_deleted')
+        schema = f'''
+            create table djmdContent(ID text, {', '.join(f'{name} text' for name in text)},
+                                     {', '.join(f'{name} int' for name in numbers)});
+            create table djmdArtist(ID text, Name text);
+            create table djmdAlbum(ID text, Name text, AlbumArtistID text);
+            create table djmdGenre(ID text, Name text);
+            create table djmdKey(ID text, ScaleName text);
+            create table djmdLabel(ID text, Name text);
+            create table djmdSongMyTag(ContentID text, MyTagID text);
+            create table djmdPlaylist(ID text, ParentID text, Name text, Attribute int, SmartList text);
+            create table djmdSongPlaylist(PlaylistID text, ContentID text, TrackNo int, rb_local_deleted int);
+            create table djmdCue(ContentID text);
+        '''
+        content = []
+        for number in range(60):
+            pick = str(number % 5) if number % 7 else None
+            day = f'20{20 + number % 6}-0{1 + number % 9}-11'
+            path = f'/none/Song {number}.wav'
+            content.append((str(number), f'Title {number % 4}' if number % 6 else None, f'Song {number}.wav',
+                            f'note {number % 3}', day, day, f'{day} 10:00:00', *[pick] * 8, pick,
+                            None if number % 10 == 3 else path, path if number % 20 == 3 else None,
+                            12000 + number % 8 * 100, number % 6 * 51, 2000 + number % 5 or None, number * 9,
+                            number % 4, int(number % 11 == 0)))
+        names = [(str(number), f'Name {number}') for number in range(5)]
+        rules = {
+            **{name: [(8, 'name 1', ''), (9, 'Name 2', ''), (1, 'NAME 3', ''), (2, 'x', ''), (10, 'name', ''),
+                      (11, '4', '')]
+               for name in ('artist', 'album', 'albumArtist', 'originalArtist', 'producer', 'remixedBy', 'genre',
+                            'key', 'label')},
+            'name': [(1, 'Title 2', ''), (10, 'song', '')], 'fileName': [(11, '7.wav', '')],
+            'comments': [(8, 'NOTE 1', '')], 'grouping': [(1, '3', ''), (2, '3', '')],
+            'bpm': [(5, '12100', '12300'), (3, '12400', '')], 'rating': [(4, '102', '')],
+            'year': [(1, '2003', '')], 'duration': [(3, '200', '')], 'counter': [(1, '0', ''), (2, '0', '')],
+            'myTag': [(8, '-5', ''), (9, '9', '')],
+            **{name: [(3, '2023-01-01', ''), (5, '2021-01-01', '2024-01-01'), (6, '40', '')]
+               for name in ('stockDate', 'dateCreated', 'dateReleased')}}
+        node = '<CONDITION PropertyName="{}" Operator="{}" ValueLeft="{}" ValueRight="{}" ValueUnit="month"/>'.format
+        queries = [f'<NODE LogicalOperator="1">{node(name, *rule)}</NODE>' for name in rules for rule in rules[name]]
+        for logic in (1, 2):
+            queries.append(f'<NODE LogicalOperator="{logic}">' + node('artist', 8, '1', '')
+                           + node('bpm', 3, '12200', '') + node('myTag', 9, '9', '') + '</NODE>')
+        playlists = [('folder', 'root', 'Smart', 1, None), ('own', 'root', 'Own', 0, None),
+                     *((f's{number}', 'folder', f'Smart {number}', 4, query) for number, query in enumerate(queries))]
+        source = database(
+            self.tmp / 'counts.db', schema, djmdContent=content, djmdArtist=names, djmdGenre=names, djmdKey=names,
+            djmdLabel=names, djmdAlbum=[(ident, name, ident) for ident, name in names], djmdPlaylist=playlists,
+            djmdSongMyTag=[(str(number), str(2 ** 32 - 5) if number % 2 else '9') for number in range(0, 60, 3)],
+            djmdSongPlaylist=[('own', '1', 1, 0), ('own', '1', 2, 0), ('own', '2', 3, 1), ('own', '11', 4, 0),
+                              ('own', 'unknown', 5, 0), ('own', '13', 6, 0)])
+        read = {}
+        for playlist in playlists:
+            library = read_library(source, self.tmp / 'work', analysis=False, selected=[playlist[0]])
+            read[playlist[0]] = sum(len(entry.tracks) for entry in library.playlists)
+        counted = {row['id']: row['songs'] for row in playlist_catalog(source)}
+        self.assertEqual(counted, read)
+        self.assertEqual(counted['own'], 3)
+        self.assertGreater(len(set(counted.values())), 12)
+
+    def test_a_smart_playlist_that_cannot_be_read_has_no_count(self):
+        good = ('<NODE LogicalOperator="1"><CONDITION PropertyName="{}" Operator="1" ValueLeft="{}" ValueRight=""/>'
+                '</NODE>').format
+        source = database(
+            self.tmp / 'broken.db', FULL_SCHEMA,
+            djmdContent=[('1', '/none/a.wav', None, 'A', 12000, 0, 1, 0)],
+            djmdPlaylist=[('folder', 'root', 'Folder', 1, 1, None, 0),
+                          ('fine', 'folder', 'Fine', 4, 1, good('name', 'a'), 0),
+                          ('broken', 'folder', 'Broken', 4, 2, '<broken', 0),
+                          ('odd', 'folder', 'Odd', 4, 3, good('bpm', 'fast'), 0)])
+        self.assertEqual({row['id']: row['songs'] for row in playlist_catalog(source)},
+                         {'folder': 1, 'fine': 1, 'broken': None, 'odd': None})
+
+    def test_a_library_without_a_song_table_still_shows_its_tree(self):
+        rule = ('<NODE LogicalOperator="1"><CONDITION PropertyName="name" Operator="1" ValueLeft="a" ValueRight=""/>'
+                '</NODE>')
+        source = database(
+            self.tmp / 'bare.db', 'create table djmdPlaylist(ID text, ParentID text, Name text, Attribute int,'
+            ' SmartList text)', djmdPlaylist=[('smart', 'root', 'Smart', 4, rule), ('plain', 'root', 'Plain', 0, None)])
+        self.assertEqual({row['id']: row['songs'] for row in playlist_catalog(source)}, {'smart': 0, 'plain': 0})
+
+    def test_folders_that_hold_each_other_are_counted_once(self):
+        source = database(
+            self.tmp / 'loop.db', FULL_SCHEMA, djmdContent=[('1', '/none/a.wav', None, 'A', 12000, 0, 1, 0)],
+            djmdPlaylist=[('a', 'b', 'A', 1, 1, None, 0), ('b', 'a', 'B', 1, 1, None, 0),
+                          ('c', 'b', 'C', 0, 1, None, 0)],
+            djmdSongPlaylist=[('c', '1', 1, 0)])
+        self.assertEqual({row['id']: row['songs'] for row in playlist_catalog(source)}, {'a': 1, 'b': 1, 'c': 1})
 
 
 def cloud_row(**extra):
@@ -422,26 +518,29 @@ class Sources(Home):
             insert into djmdContent values('6','/contents_9/p.mp3',null,'Placeholder',12000,2,5,0);
         ''')
         self.patch(reader, 'cloud_only', return_value=True)
-        library = read_library(source, self.tmp / 'work', full_inventory=True)
+        library = read_library(source, self.tmp / 'work')
         by_track = {}
         for warning in library.warnings:
             by_track.setdefault(warning.get('track'), []).append((warning['code'], warning['message']))
-        self.assertEqual(by_track['3'], [('missing_file', 'Music file unavailable: /contents_2/b.mp3')])
+        self.assertEqual(by_track['3'], [('missing_file', "Cloud9Music can't find this song on this "
+                                         'Mac. Put the file back, then check again: /contents_2/b.mp3')])
         self.assertEqual(by_track['5'], [(
             'missing_file', 'This track is on another cloud service (for example Google Drive), '
             'which Cloud9Music cannot read: /gdrive/x.mp3')])
         codes = [code for code, _ in by_track['6']]
         self.assertIn('cloud_placeholder', codes)
+        self.assertTrue(all(message.startswith('In the cloud, not on this Mac') for code, message in by_track['6']
+                            if code == 'cloud_placeholder'))
         self.assertNotIn('missing_file', codes)
 
     def test_sources_are_tallied(self):
-        library = read_library(self.library(), self.tmp / 'work', analysis=False, full_inventory=True)
+        library = read_library(self.library(), self.tmp / 'work', analysis=False)
         self.assertEqual(library.sources, {'local': 1, 'dropbox': 1, 'not_downloaded': 0, 'missing': 1,
                                            'unsupported_service': 0, 'deleted': 1})
         self.assertEqual(sorted(t.availability for t in library.tracks.values()), ['dropbox', 'local', 'missing'])
 
     def test_a_scoped_read_tallies_only_playlist_tracks(self):
-        library = read_library(self.library(), self.tmp / 'work', analysis=False, full_inventory=True, selected=['p'])
+        library = read_library(self.library(), self.tmp / 'work', analysis=False, selected=['p'])
         self.assertEqual((library.sources['dropbox'], library.sources['local'], library.sources['deleted']), (1, 0, 1))
 
 
@@ -472,7 +571,7 @@ class Fields(Temp):
 
     def test_color_numbers_date_and_my_tags_are_read_in_every_mode(self):
         source = self.library()
-        for index, options in enumerate(({'full_inventory': True}, {'selected': ['list'], 'excluded': []})):
+        for index, options in enumerate(({}, {'selected': ['list'], 'excluded': []})):
             with self.subTest(options=options):
                 library = read_library(source, self.tmp / f'work{index}', **options)
                 one = library.tracks['1']
@@ -480,7 +579,7 @@ class Fields(Temp):
                                  ('Pink', 'FF007F', '3', '2', ''))
                 self.assertEqual(one.source_added, '2024-05-06')
                 self.assertEqual(one.my_tags, [['Mood', 'Warm']])
-                if options.get('full_inventory'):
+                if not options:
                     two = library.tracks['2']
                     self.assertEqual((two.color, two.color_rgb, two.track_number, two.disc_number, two.source_added),
                                      ('', '', '', '', ''))
@@ -492,7 +591,7 @@ class Fields(Temp):
         for index, (stock, expected) in enumerate(cases):
             with self.subTest(stock=stock):
                 change(source, f"update djmdContent set StockDate='{stock}' where ID='1'")
-                library = read_library(source, self.tmp / f'work{index}', full_inventory=True)
+                library = read_library(source, self.tmp / f'work{index}')
                 self.assertEqual(library.tracks['1'].source_added, expected)
 
     def test_a_scoped_read_without_color_or_tag_rows_emits_no_label_warnings(self):
@@ -505,13 +604,6 @@ class Fields(Temp):
                 library = read_library(source, self.tmp / f'work{index}', selected=['list'], excluded=[])
                 self.assertEqual(self.label_warnings(library), set())
                 self.assertEqual(library.tracks['1'].color, '')
-
-    def test_full_inventory_warns_about_a_missing_color_and_my_tag(self):
-        source = self.library()
-        change(source, "update djmdContent set ColorID='99' where ID='1';"
-                       "insert into djmdSongMyTag values('1','404');")
-        library = read_library(source, self.tmp / 'work', full_inventory=True)
-        self.assertEqual(self.label_warnings(library), {'track_color', 'my_tag'})
 
 
 if __name__ == '__main__':

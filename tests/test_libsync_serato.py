@@ -12,7 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from libsync.model import Library, Playlist, Track  # noqa: E402
-from libsync.safety import SyncError  # noqa: E402
+from libsync.safety import CratesChanged, SyncError  # noqa: E402
 from libsync.serato_library import default_path, finalize_grid_assets, stage_library  # noqa: E402
 from tests.libsync_helpers import make_serato_db  # noqa: E402
 
@@ -80,11 +80,25 @@ class Staging(unittest.TestCase):
         changes, state = stage_library(library, self.db, {})
         self.assertEqual(self.rows('select count(*) from asset'), [(1,)])
         self.assertEqual(changes['crates_added'], 4)
+        self.assertEqual(self.rows("select name from container where name like 'set%' order by id"),
+                         [('Set',), ('set (2)',)])
+        self.assertEqual(changes['playlist_counts']['b']['name'], 'set (2)')
+        again, _ = stage_library(library, self.db, state)
+        self.assertEqual(again['crates_updated'], 0)
         self.assertEqual(len(state['playlists']), 3)
         self.assertEqual(changes['playlist_counts']['__all_tracks__'],
                          {'transferred': 1, 'skipped': 0, 'duplicates': 1})
         self.assertEqual(self.rows('select count(*) from container_asset where container_id=?',
                                    state['playlists']['__all_tracks__']), [(1,)])
+
+    def test_a_source_without_details_leaves_existing_entries_alone(self):
+        old, new = self.song('old.mp3'), self.song('new.mp3')
+        self.add_asset(1, old[1:], 'Real title')
+        library = Library({'a': Track('a', old, title='Label'), 'b': Track('b', new)},
+                          [Playlist('p', 'Set', tracks=['a', 'b'])])
+        changes, _ = stage_library(library, self.db, {}, update_existing=False)
+        self.assertEqual((changes['tracks_added'], changes['tracks_updated']), (1, 0))
+        self.assertEqual(self.rows('select name from asset order by id'), [('Real title',), ('new',)])
 
     def test_playlist_membership_order_updates(self):
         paths = [self.song('a.wav'), self.song('b.wav')]
@@ -124,18 +138,38 @@ class Staging(unittest.TestCase):
         self.assertEqual([w['code'] for w in changes['warnings']], ['cloud_placeholder'])
         self.assertEqual(self.rows('select count(*) from asset'), [(0,)])
 
+    def test_a_cloud_only_song_serato_has_keeps_its_place(self):
+        songs = [self.song('Beyonce\u0301.mp3'), self.song('b.mp3'), self.song('new.mp3')]
+        self.add_asset(1, str(self.tmp / 'Beyonc\u00e9.mp3')[1:], 'Kept')
+        self.add_asset(2, str(self.tmp / 'B.mp3')[1:], 'Kept too')
+        library = Library({name: Track(name, path, title='New') for name, path in zip('abc', songs)},
+                          [Playlist('p', 'Set', tracks=['b', 'a', 'c', 'b'])])
+        with mock.patch('libsync.serato_library.cloud_only', return_value=True), \
+                mock.patch('builtins.open', side_effect=AssertionError('opened a file')):
+            changes, state = stage_library(library, self.db, {}, all_tracks=False,
+                                           review_audio=mock.Mock(side_effect=AssertionError('checked a song')))
+        self.assertEqual(self.rows(MEMBER_NAMES, state['playlists']['p']),
+                         [('B.mp3',), ('Beyonc\u00e9.mp3',), ('B.mp3',)])
+        self.assertEqual(self.rows('select name from asset order by id'), [('Kept',), ('Kept too',)])
+        self.assertEqual([(w['code'], w['track'], 'keeps its place' in w['message']) for w in changes['warnings']],
+                         [('cloud_placeholder', 'a', True), ('cloud_placeholder', 'b', True),
+                          ('cloud_placeholder', 'c', False)])
+        self.assertEqual(changes['playlist_counts']['p'], {'transferred': 3, 'skipped': 1, 'duplicates': 0})
+
     def test_external_volume_track_is_skipped(self):
         library = Library({'a': Track('a', self.song('a.mp3'))}, [Playlist('p', 'Set', tracks=['a'])])
         with mock.patch('libsync.serato_library.outside_library_volume', return_value=True):
             changes, _ = stage_library(library, self.db, {})
-        self.assertEqual([w['code'] for w in changes['warnings']], ['external_volume'])
+        self.assertEqual([(w['code'], w['message']) for w in changes['warnings']], [('external_volume',
+            "This song is on an external drive, which Cloud9Music can't sync to Serato DJ yet, so it was skipped. "
+            f"Move it to this Mac, then check again: {library.tracks['a'].path}")])
 
     def test_reused_container_id_refuses_unrelated_crate(self):
         library = Library({'1': Track('1', self.song('song.wav'))}, [Playlist('p', 'Set', tracks=['1'])])
         _, state = stage_library(library, self.db, {})
         self.change('update container set name=? where id=?', 'Unrelated', state['playlists']['p'])
         before = self.db.read_bytes()
-        with self.assertRaisesRegex(SyncError, 'ownership|identity|lineage'):
+        with self.assertRaises(CratesChanged):
             stage_library(library, self.db, state)
         self.assertEqual(self.db.read_bytes(), before)
 
@@ -143,7 +177,7 @@ class Staging(unittest.TestCase):
         _, state = stage_library(Library(), self.db, {})
         self.change('update serato set time_created=12345')
         before = self.db.read_bytes()
-        with self.assertRaisesRegex(SyncError, 'ownership|identity|lineage'):
+        with self.assertRaises(CratesChanged):
             stage_library(Library(), self.db, state)
         self.assertEqual(self.db.read_bytes(), before)
 
@@ -242,7 +276,9 @@ class Staging(unittest.TestCase):
                           [Playlist('p', 'Set', tracks=['a', 'b'])])
         with mock.patch('os.path.samefile', return_value=False):
             changes, _ = stage_library(library, self.db, {})
-        self.assertEqual([(w['code'], w['track']) for w in changes['warnings']], [('case_collision', 'a')])
+        self.assertEqual([(w['code'], w['track'], w['message']) for w in changes['warnings']], [
+            ('case_collision', 'a', 'Another song has a path that differs only in upper and lower case, and the two '
+             f"could not be confirmed as the same file, so this song was skipped: {library.tracks['a'].path}")])
         self.assertEqual(self.rows('select portable_id,name from asset where id=1'), [(stored, 'Kept')])
         self.assertEqual(changes['tracks_added'], 1)
         self.assertEqual(changes['playlist_counts']['p'], {'transferred': 1, 'skipped': 1, 'duplicates': 0})

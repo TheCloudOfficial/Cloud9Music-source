@@ -3,11 +3,15 @@
 Run: .venv/bin/python -m unittest tests.test_libsync_tags
 """
 import base64
+import errno
+import os
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mutagen.aiff import AIFF  # noqa: E402
@@ -17,11 +21,13 @@ from mutagen.mp4 import MP4, MP4FreeForm  # noqa: E402
 from mutagen.wave import WAVE  # noqa: E402
 
 import seratotags  # noqa: E402
+from libsync import tags as module  # noqa: E402
 from libsync.model import Cue, Track  # noqa: E402
 from libsync.safety import SyncError, file_stamp  # noqa: E402
-from libsync.tags import (NAMES, build_tags, decode_markers, read_tags, restore_tags, tempo_map,  # noqa: E402
-                          write_tags)
-from tests.libsync_helpers import audio_hash, make_audio, make_wav, needs_ffmpeg  # noqa: E402
+from libsync.tags import (NAMES, build_tags, cue_entries, decode_markers, read_tags,  # noqa: E402
+                          restore_tags, tempo_map, write_tags)
+from tests.libsync_helpers import (FOLDER_BARRIERS, SONG_BARRIERS, audio_hash, barrier, make_audio,  # noqa: E402
+                                   make_wav, needs_ffmpeg)
 
 OLD_MAP = tempo_map(0.1, 100.0)
 
@@ -105,6 +111,13 @@ class Markers(unittest.TestCase):
         build_tags(Track('a', 'x.mp3'), {'Serato Markers_': b'legacy'}, losses=quiet)
         self.assertEqual(quiet, [])
 
+    def test_cue_entries_come_from_either_marker_tag(self):
+        tags, _ = build_tags(Track('a', '', cues=[Cue(500, slot=0), Cue(1000, 2000, label='Loop')]), {})
+        self.assertEqual([kind for kind, _ in cue_entries(tags)], ['CUE', 'LOOP'])
+        self.assertTrue(cue_entries({'Serato Markers_': tags['Serato Markers_']}))
+        self.assertEqual(cue_entries({}), [])
+        self.assertEqual(cue_entries({'Serato Markers_': b'\x02\x05' + bytes(3) + b'\x01' + b'\x7f' * 22}), [])
+
 
 class TempoMap(unittest.TestCase):
     def test_tempo_map_matches_the_one_the_app_writes(self):
@@ -174,6 +187,85 @@ class Files(Temp):
         with self.assertRaisesRegex(SyncError, 'changed'):
             write_tags(path, {}, expected)
         self.assertEqual(path.read_bytes(), b'newer user file')
+
+    def test_a_write_replaces_the_song_and_leaves_no_copy(self):
+        path = make_wav(self.tmp / 'song.wav')
+        inode, seen = path.stat().st_ino, []
+        write_tags(path, {'Serato BeatGrid': b'grid'},
+                   before_replace=lambda: seen.extend(entry.name for entry in self.tmp.iterdir()))
+        self.assertNotEqual(path.stat().st_ino, inode)
+        self.assertEqual([name[:5] for name in sorted(seen)], ['.~c9-', 'song.'])
+        self.assertEqual(list(self.tmp.iterdir()), [path])
+
+    def test_a_failed_write_leaves_the_song_and_no_copy(self):
+        path = make_wav(self.tmp / 'song.wav')
+        before = file_stamp(path)
+        for name in ('clone_file', '_write_tags', 'durable_replace'):
+            with self.subTest(step=name), mock.patch.object(module, name, side_effect=OSError('failed')):
+                with self.assertRaises(OSError):
+                    write_tags(path, {'Serato BeatGrid': b'grid'})
+            self.assertEqual(file_stamp(path), before)
+            self.assertEqual(list(self.tmp.iterdir()), [path])
+
+    def test_a_song_edited_while_its_copy_is_written_is_kept(self):
+        path = make_wav(self.tmp / 'song.wav')
+        with self.assertRaisesRegex(SyncError, 'changed'):
+            write_tags(path, {'Serato BeatGrid': b'grid'}, before_replace=lambda: path.write_bytes(b'mine'))
+        self.assertEqual(path.read_bytes(), b'mine')
+        self.assertEqual(list(self.tmp.iterdir()), [path])
+
+    def test_a_link_stays_a_link(self):
+        path = make_wav(self.tmp / 'song.wav')
+        link = self.tmp / 'link.wav'
+        link.symlink_to(path)
+        write_tags(link, {'Serato BeatGrid': b'grid'})
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(read_tags(path), {'Serato BeatGrid': b'grid'})
+
+    def test_a_song_that_went_to_the_cloud_is_never_opened(self):
+        path = make_wav(self.tmp / 'song.wav')
+        with mock.patch.object(module, 'cloud_only', return_value=True), \
+                mock.patch.object(module, 'clone_file') as clone:
+            with self.assertRaisesRegex(SyncError, 'in the cloud, not on this Mac'):
+                write_tags(path, {})
+        clone.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS file locks')
+    def test_a_song_that_cannot_be_changed_says_why_and_leaves_no_copy(self):
+        path = make_wav(self.tmp / 'song.wav')
+        os.chflags(path, 2)
+        with self.assertRaisesRegex(SyncError, 'locked.*Get Info'):
+            write_tags(path, {})
+        os.chflags(path, 0)
+        for change, undo in ((['+a', 'everyone deny delete'], ['-N']), (['444'], ['644'])):
+            with self.subTest(change=change):
+                subprocess.run(['/bin/chmod', *change, path], check=True)
+                with self.assertRaisesRegex(SyncError, "isn't allowed to change"):
+                    write_tags(path, {'Serato BeatGrid': b'grid'})
+                subprocess.run(['/bin/chmod', *undo, path], check=True)
+                self.assertEqual(list(self.tmp.iterdir()), [path])
+        self.tmp.chmod(0o500)
+        self.addCleanup(self.tmp.chmod, 0o700)
+        with self.assertRaisesRegex(SyncError, "isn't allowed to change"):
+            write_tags(path, {'Serato BeatGrid': b'grid'})
+
+    def test_no_copy_is_left_when_the_song_or_its_folder_forbids_the_write(self):
+        path = make_wav(self.tmp / 'song.wav')
+        before = path.read_bytes()
+        for target, commands in ((path, SONG_BARRIERS), (self.tmp, FOLDER_BARRIERS)):
+            for command in commands:
+                with self.subTest(target=target.name, command=command):
+                    with barrier(target, command), self.assertRaisesRegex(SyncError, 'In Finder, .*then try again'):
+                        write_tags(path, {'Serato BeatGrid': b'grid'})
+                    self.assertEqual(list(self.tmp.iterdir()), [path])
+                    self.assertEqual(path.read_bytes(), before)
+
+    def test_a_full_disk_is_named_even_through_mutagen(self):
+        path = make_wav(self.tmp / 'song.wav')
+        for error in (OSError(errno.ENOSPC, 'full'), module.MutagenError(OSError(errno.ENOSPC, 'full'))):
+            with mock.patch.object(module, '_write_tags', side_effect=error):
+                with self.assertRaisesRegex(SyncError, 'disk is full. Free some space on it, then try again.'):
+                    write_tags(path, {})
 
     def test_wav_write_and_restore_preserve_audio_and_title(self):
         path = make_wav(self.tmp / 'sample.wav')

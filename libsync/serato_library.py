@@ -10,7 +10,7 @@ from string import ascii_lowercase, ascii_uppercase
 from unicodedata import normalize
 
 from .model import Playlist, canonical_date, effective_color_rgb
-from .safety import SyncError, available, cloud_only
+from .safety import CratesChanged, SyncError, available, cloud_only
 
 SCHEMA_VERSION=202
 ASCII_FOLD = str.maketrans(ascii_uppercase, ascii_lowercase)
@@ -72,21 +72,67 @@ def outside_library_volume(path):
     return Path(path).resolve().is_relative_to('/Volumes')
 
 
+def library_lineage(conn):
+    return [conn.execute('select time_created from serato').fetchone()[0],
+            conn.execute('select hex(uuid) from serato_db').fetchone()[0]]
+
+
+def crate_identity(conn, cid):
+    row = conn.execute('select name,parent_id,type,space_id,time_added,portable_id from container where id=?',
+                       (cid,)).fetchone()
+    if row is None:
+        return None
+    members = conn.execute('select a.portable_id from container_asset ca '
+                           'join space_asset sa on sa.id=ca.space_asset_id join asset a on a.id=sa.asset_id '
+                           'where ca.container_id=? order by ca.list_order,ca.id', (cid,)).fetchall()
+    return {'row': list(row), 'members': [r[0] for r in members]}
+
+
 def ownership_identity(conn, state):
-    created = conn.execute('select time_created from serato').fetchone()[0]
-    identity = conn.execute('select hex(uuid) from serato_db').fetchone()[0]
     ids = {state.get('root_id'), *state.get('playlists', {}).values(),
            *state.get('archived_root_ids', []), *state.get('archived_playlist_ids', [])} - {None}
     containers = {}
     for cid in sorted(ids):
-        row = conn.execute('select name,parent_id,type,space_id,time_added,portable_id from container where id=?',
-                           (cid,)).fetchone()
-        if row is None:raise SyncError('Saved crate ownership is missing; choose new managed crates')
-        members = conn.execute('select a.portable_id from container_asset ca '
-                               'join space_asset sa on sa.id=ca.space_asset_id join asset a on a.id=sa.asset_id '
-                               'where ca.container_id=? order by ca.list_order,ca.id', (cid,)).fetchall()
-        containers[str(cid)] = {'row': list(row), 'members': [r[0] for r in members]}
-    return {'lineage': [created, identity], 'containers': containers}
+        crate = crate_identity(conn, cid)
+        if crate is None: raise CratesChanged()
+        containers[str(cid)] = crate
+    return {'lineage': library_lineage(conn), 'containers': containers}
+
+
+def unchanged_crates(conn, state):
+    """The part of a saved state that Serato DJ left alone. An edited set drops out without its neighbours."""
+    saved, root = state.get('identity'), state.get('root_id')
+    if not saved or saved['lineage'] != library_lineage(conn):
+        return {}
+    crates = saved['containers']
+    current = crate_identity(conn, root)
+    # Songs put straight into the root crate are the DJ's, and no send touches them.
+    if current is None or current['row'] != crates[str(root)]['row']:
+        return {}
+    same = {cid: crates[str(cid)]['row'][1] for cid in state['playlists'].values()
+            if crate_identity(conn, cid) == crates[str(cid)]}
+    kept = {root}
+    # A set inside an edited folder stays there, so a new folder gets a new copy of it.
+    while found := {cid for cid, parent in same.items() if parent in kept} - kept:
+        kept |= found
+    state = {'root_id': root, 'playlists': {key: cid for key, cid in state['playlists'].items() if cid in kept}}
+    return {**state, 'identity': ownership_identity(conn, state)}
+
+
+def complete_ownership(state):
+    """Whether a state read back from disk has everything the checks here rely on."""
+    try:
+        crates = state['identity']['containers']
+        ids = [*state['playlists'].values(), *state.get('archived_root_ids', []),
+               *state.get('archived_playlist_ids', []), *([state['root_id']] if 'root_id' in state else [])]
+        lineage, rows = state['identity']['lineage'], [crate['row'] for crate in crates.values()]
+        return (isinstance(lineage, list) and {str(cid) for cid in ids} == crates.keys()
+                and all(type(cid) is int and 0 < cid < 2 ** 63 for cid in ids)
+                and all(isinstance(crate['members'], list) for crate in crates.values())
+                and all(isinstance(row, list) and len(row) == 6
+                        and not any(isinstance(value, (list, dict)) for value in row) for row in rows))
+    except (AttributeError, KeyError, TypeError):
+        return False
 
 
 def validate_ownership(conn, state, *, allow_renamed=False):
@@ -101,11 +147,13 @@ def validate_ownership(conn, state, *, allow_renamed=False):
             }}
         saved, current = without_names(saved), without_names(current)
     if saved != current:
-        raise SyncError('Saved crate ownership or library lineage changed; choose new managed crates')
+        raise CratesChanged()
 
 
 def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_date=None, library_path=None, *,
-                  root_label="Rekordbox Sync", review_audio=None, all_tracks=True):
+                  root_label="Rekordbox Sync", review_audio=None, all_tracks=True,
+                  update_existing=True, append=False):
+    """append=True puts new crates after the ones already in the root crate, and leaves those in their places."""
     library_path = library_path or root_copy
     requested = dict.fromkeys([*library.tracks,
                                *(tid for p in library.playlists if p.id != '__all_tracks__' for tid in p.tracks)])
@@ -147,14 +195,13 @@ def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_dat
             check_cancel()
             if not available(tr.path):
                 changes['warnings'].append({'code':'missing_file','track':tid,
-                                            'message':f'Unavailable music file: {tr.path}'});continue
-            if cloud_only(Path(tr.path).stat()):
-                changes['warnings'].append({'code':'cloud_placeholder','track':tid,'message':
-                    'In the cloud, not on this Mac. Download the file to this Mac, '
-                    f'then run again: {tr.path}'});continue
-            if outside_library_volume(tr.path):
+                                            'message':"Cloud9Music can't find this song on this Mac. Put the file "
+                                            f'back, then check again: {tr.path or tr.title}'});continue
+            in_cloud=cloud_only(Path(tr.path).stat())
+            if not in_cloud and outside_library_volume(tr.path):
                 changes['warnings'].append({'code':'external_volume','track':tid,'message':
-                    'External-volume library writes are not supported in this version; track skipped.'});continue
+                    "This song is on an external drive, which Cloud9Music can't sync to Serato DJ yet, so it was "
+                    f'skipped. Move it to this Mac, then check again: {tr.path}'});continue
             pid=portable(tr.path)
             old=assets.get(pid) or composed.get(normalize('NFC',pid))
             # Entries differing only in accent form belong to the NFC lookup above.
@@ -163,10 +210,19 @@ def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_dat
                 old=next((asset for asset in colliding
                           if same_file(track_path(asset['portable_id'], library_path), tr.path)), None)
                 # The portable_id index ignores ASCII case only.
-                if not old and any(ascii_fold(asset['portable_id'] or '')==ascii_fold(pid) for asset in colliding):
+                if not old and not in_cloud and any(
+                        ascii_fold(asset['portable_id'] or '')==ascii_fold(pid) for asset in colliding):
                     changes['warnings'].append({'code':'case_collision','track':tid,'message':
-                        'Serato DJ already has a different file whose path differs only in upper and lower case, '
-                        f'so this song was left out. Rename one of the files, then run again: {tr.path}'});continue
+                        'Another song has a path that differs only in upper and lower case, and the two could not be '
+                        f'confirmed as the same file, so this song was skipped: {tr.path}'});continue
+            if in_cloud:
+                sid=space_assets.get(old['id']) if old else None
+                if sid is not None: track_ids[tid]=sid
+                place=('This song keeps its place in Serato DJ, but its details and cues were not updated. '
+                       if sid is not None else '')
+                changes['warnings'].append({'code':'cloud_placeholder','track':tid,'message':
+                    f'In the cloud, not on this Mac. {place}Download the file to this Mac, '
+                    f'then check again: {tr.path}'});continue
             sid=seen.get(pid) or (claimed.get(old['id']) if old else None)
             if sid is not None:
                 track_ids[tid]=sid
@@ -203,13 +259,15 @@ def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_dat
                 values['portable_id']=old['portable_id']
                 values['file_name']=old['file_name']
                 aid=old['id']
-                if any((str(old.get(k))!=str(v)
-                        if k in ('track_number','part_of_set') and old.get(k) is not None else old.get(k)!=v)
-                       for k,v in values.items()):
+                differs=any((str(old.get(k))!=str(v)
+                             if k in ('track_number','part_of_set') and old.get(k) is not None else old.get(k)!=v)
+                            for k,v in values.items())
+                if update_existing and differs:
                     conn.execute('update asset set '+','.join(k+'=?' for k in values)+',revision=? where id=?',
                                  (*values.values(),revision,aid))
                     changes['tracks_updated']+=1
             else:
+                values['name']=values['name'] or Path(tr.path).stem
                 if 'time_added' in columns and canonical_date(tr.source_added):
                     added=datetime.strptime(tr.source_added,'%Y-%m-%d').replace(tzinfo=timezone.utc)
                     values['time_added']=int(added.timestamp())
@@ -231,13 +289,14 @@ def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_dat
             existing=conn.execute('select * from container where id=?',(cid,)).fetchone() if cid else None
             if cid and existing is None: cid=None
             if existing and existing['space_id']!=space:
-                raise SyncError('Saved crate ownership no longer matches this library')
+                raise CratesChanged()
             named='from container where parent_id=? and name=? collate nocase and type=1 and id<>?'
-            collision=conn.execute('select id '+named,(parent,name,cid or -1)).fetchone()
-            if collision:
-                name=f'{name} [{source_id}]'
-                if conn.execute('select 1 '+named,(parent,name,cid or -1)).fetchone():
-                    raise SyncError('Crate name collision requires manual review')
+            base,copy_number=name,2
+            while conn.execute('select 1 '+named,(parent,name,cid or -1)).fetchone():
+                name=f'{base} ({copy_number})';copy_number+=1
+            if append and parent==state.get('root_id'):
+                order=(existing['list_order'] if cid and existing['parent_id']==parent else conn.execute(
+                    'select coalesce(max(list_order),0)+1 from container where parent_id=?',(parent,)).fetchone()[0])
             if cid:
                 if (existing['name'],existing['parent_id'],existing['list_order'])!=(name,parent,order):
                     conn.execute('update container set name=?,parent_id=?,list_order=?,revision=? where id=?',
@@ -269,8 +328,16 @@ def stage_library(library, root_copy, state, check_cancel=lambda: None, sync_dat
             if pl.id in visiting:raise SyncError('Source playlist hierarchy contains a cycle')
             visiting.add(pl.id)
             parent=sync_playlist(by_id[pl.parent]) if pl.parent in by_id else managed_root
-            cid=container(pl.id,pl.name,parent,pl.order)
             expected=[track_ids[t] for t in pl.tracks if t in track_ids]
+            cid=state['playlists'].get(pl.id)
+            if pl.tracks and not expected and conn.execute(
+                    'select 1 from container where id=? and space_id=?',(cid,space)).fetchone():
+                changes['warnings'].append({'code':'kept_crate','track':None,'message':
+                    f'None of the songs in “{pl.name}” can be synced now, so its crate in Serato DJ stays as it '
+                    'is. See the warning for each song, then check again.'})
+                playlist_counts[pl.id]={'transferred':0,'skipped':len(pl.tracks),'duplicates':0}
+                done[pl.id]=cid;visiting.remove(pl.id);return cid
+            cid=container(pl.id,pl.name,parent,pl.order)
             before = len(expected)
             if pl.id == '__all_tracks__':
                 expected = list(dict.fromkeys(expected))

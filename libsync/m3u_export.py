@@ -99,6 +99,10 @@ def write_playlists(library: Library, folder: Path) -> dict:
             if is_folder:
                 walk(playlist.id, target)
 
-    folder.mkdir(parents=True, exist_ok=True)
-    walk(None, folder)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        walk(None, folder)
+    except OSError as error:
+        raise SyncError(f"Cloud9Music couldn't save the playlist files in {folder} ({error.strerror or error}). "
+                        'Choose another folder, then try again.') from error
     return report
