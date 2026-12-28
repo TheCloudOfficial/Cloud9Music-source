@@ -2,7 +2,8 @@
 
 The work itself is libsync/engine.py. This file gives it routes, one worker thread and one job at a time. The page
 polls /api/sync/state, which only looks at what is in memory or in small files, so it answers at once while a job runs.
-A finished job's playlists or report are fetched once from /api/sync/result.
+A finished job's playlists or report are fetched from /api/sync/result. The last job that wasn't only a read of the
+playlists is kept beside them, because every page that opens starts such a read.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from libsync.sources import FileSource
 bp = Blueprint("synctab", __name__)
 CTX: dict = {}
 WRITES = ("apply", "undo")
+ASKED = ("source", "file", "target", "selected", "tags", "destination_mode")
 EXAMPLES = 50          # songs named in each list the page gets; the count is always the full one
 PLAYLIST_FILES = (".m3u", ".m3u8", ".xml")
 READING = {"rekordbox": "Reading your rekordbox library…", "serato": "Reading your Serato DJ library…"}
@@ -47,7 +49,7 @@ def init(app, *, data_dir: Path, rekordbox_db, app_version: str, exports: Path) 
     """rekordbox_db() -> the path of the library rekordbox uses, or None."""
     engine = Engine(data_dir / "sync", app_version, song_written=_song_written)
     CTX.update(engine=engine, rekordbox_db=rekordbox_db, exports=exports, lock=threading.Lock(), q=queue.Queue(),
-               job=None, picked=set(), past=({}, []), untold=[])
+               job=None, last=None, picked=set(), past=({}, []), untold=[])
     try:
         _tell_cut_off(engine)
     except Exception as e:  # noqa: BLE001 - the app must start
@@ -70,14 +72,15 @@ def writing() -> bool:
     return job is not None and job["kind"] in WRITES
 
 
-def _start(kind: str, work, message: str, sync_id: str | None = None) -> dict | None:
-    """Hand work() to the worker, or return None when a job is still running."""
+def _start(kind: str, work, message: str, sync_id: str | None = None, **asked) -> dict | None:
+    """Hand work() to the worker, or return None when a job is still running. `asked` holds the ASKED parts of the
+    request, so that a page can tell whose answer this is."""
     with CTX["lock"]:
         if _running():
             return None
         job = {"id": uuid.uuid4().hex, "kind": kind, "status": "running", "message": message, "sync_id": sync_id,
                "stopping": False, "result": None, "error": None, "can_keep": False, "kept": [], "new_crates": False,
-               "engine_status": CTX["engine"].status, "done": threading.Event()}
+               "engine_status": CTX["engine"].status, "done": threading.Event()} | dict.fromkeys(ASKED) | asked
         CTX["job"] = job
     CTX["q"].put((job, work))
     return job
@@ -89,6 +92,8 @@ def _worker() -> None:
         end = _run(job, work)
         with CTX["lock"]:
             job.update(end)
+            if job["kind"] != "catalog":
+                CTX["last"] = job
         job["done"].set()
 
 
@@ -129,7 +134,7 @@ def _job_view(job: dict | None) -> dict | None:
         return None
     with CTX["lock"]:
         v = {k: job[k] for k in ("id", "kind", "status", "message", "sync_id", "stopping", "error", "can_keep",
-                                 "new_crates")}
+                                 "new_crates", *ASKED)}
         v |= _first_kept(job["kept"]) | {"ready": job["status"] == "done"}
     if v["status"] == "running":
         v["message"] = _progress(job, v["message"])
@@ -175,7 +180,7 @@ def _review(source, target: str, selected: list[str] | None, tags: bool, destina
         report = engine.preview_xml(_settings(), selected, source=from_file)
     else:
         report = engine.preview(_settings(), selected, source=from_file, tags=tags, destination_mode=destination_mode)
-    return report if report["status"] == "cancelled" else _report(report)
+    return report if report["status"] == "cancelled" else _report(report) | {"tags": tags}
 
 
 def _spellings(path: str) -> list[str]:
@@ -290,6 +295,10 @@ def _source(d: dict):
     return FileSource(Path(d["file"]))
 
 
+def _origin(d: dict) -> dict:
+    return {"source": d["source"], "file": d["file"] if d["source"] == "file" else None}
+
+
 def _selected(d: dict) -> list[str] | None:
     """The chosen playlists. None is the whole library."""
     ids = d.get("selected")
@@ -315,8 +324,8 @@ def _known(ident, record: str) -> str:
     return ident
 
 
-def _begin(*args) -> dict:
-    job = _start(*args)
+def _begin(*args, **asked) -> dict:
+    job = _start(*args, **asked)
     if job is None:
         raise Refused(BUSY, 409)
     return job
@@ -326,6 +335,7 @@ def _begin(*args) -> dict:
 def api_state():
     job = CTX["job"]
     view = _job_view(job)
+    last = _job_view(CTX["last"])        # before the records, so that a sync that is done here is in them
     past = _past()
     ids = {j["sync_id"] for j in (job if view and view["status"] == "running" else None, _running()) if j}
     history = [e | {"status": "running"} if e["id"] in ids else e for e in past]
@@ -334,13 +344,14 @@ def api_state():
     except SyncError:                    # the engine checks again, and refuses, before it writes
         apps = []
     return jsonify(serato4=default_path().is_file(), rekordbox=bool(CTX["rekordbox_db"]()), running=apps, job=view,
-                   history=history[:20], recovery=[e for e in history if e["status"] in UNFINISHED])
+                   last=last, history=history[:20], recovery=[e for e in history if e["status"] in UNFINISHED])
 
 
 @bp.get("/api/sync/result")
 def api_result():
-    job = CTX["job"]
-    if not job or request.args.get("id") != job["id"]:
+    ident = request.args.get("id")
+    job = next((j for j in (CTX["job"], CTX["last"]) if j and j["id"] == ident), None)
+    if not job:
         return jsonify(error=NO_REVIEW), 404
     if job["status"] != "done":
         return jsonify(error="This isn't finished, so there's nothing to show yet."), 409
@@ -363,9 +374,10 @@ def api_choose_file():
 
 @bp.post("/api/sync/catalog")
 def api_catalog():
-    source = _source(_body())
+    d = _body()
+    source = _source(d)
     message = READING[source] if isinstance(source, str) else f"Reading {source.label}…"
-    _begin("catalog", lambda: {"tree": CTX["engine"].catalog(_settings(), source)}, message)
+    _begin("catalog", lambda: {"tree": CTX["engine"].catalog(_settings(), source)}, message, **_origin(d))
     return jsonify(started=True)
 
 
@@ -378,7 +390,8 @@ def api_preview():
     if mode not in ("replace", "new"):
         raise Refused("Choose whether to update your crates or make new ones.")
     selected, tags = _selected(d), _tags(d)
-    _begin("preview", lambda: _review(source, target, selected, tags, mode), "Reading your libraries…")
+    _begin("preview", lambda: _review(source, target, selected, tags, mode), "Reading your libraries…",
+           **_origin(d), target=target, selected=selected, tags=tags, destination_mode=mode)
     return jsonify(started=True)
 
 
@@ -387,7 +400,7 @@ def api_apply():
     d = _body()
     ident, tags = _known(d.get("id"), "preview.json"), _tags(d)
     _begin("apply", lambda: _write(lambda: CTX["engine"].apply(ident, tags=tags)),
-           "Checking that nothing changed since the review…", ident)
+           "Checking that nothing changed since the review…", ident, target="serato", tags=tags)
     return jsonify(started=True)
 
 
@@ -396,7 +409,7 @@ def api_undo():
     d = _body()
     ident, keep = _known(d.get("id"), "journal.json"), d.get("keep_changes") is True
     _begin("undo", lambda: _write(lambda: CTX["engine"].restore(ident, keep_changes=keep)),
-           "Undoing the sync…", ident)
+           "Undoing the sync…", ident, target="serato")
     return jsonify(started=True)
 
 
@@ -406,10 +419,11 @@ def api_export():
     d = _body()
     if "id" in d:
         ident = _known(d["id"], "preview.json")
-        job = _begin("export", lambda: _save_xml(ident), "Making the XML file…")
+        job = _begin("export", lambda: _save_xml(ident), "Making the XML file…", ident, target="xml")
     elif d.get("target") == "m3u":
         source, selected = _source(d), _selected(d)
-        job = _begin("export", lambda: _save_m3u(source, selected), "Making the playlist files…")
+        job = _begin("export", lambda: _save_m3u(source, selected), "Making the playlist files…",
+                     **_origin(d), target="m3u", selected=selected)
     else:
         raise Refused("Check the changes first, then save the XML file.")
     job["done"].wait()

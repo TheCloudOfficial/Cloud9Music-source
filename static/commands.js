@@ -24,7 +24,7 @@ window.C9Cmd = (() => {
   const sizeAt = () => sizes().findIndex((r) => r.checked);
   const text = (to) => ({ can: () => { const n = to(sizeAt()); return n !== sizeAt() && n >= 0 && n < sizes().length; },
                           run: () => sizes()[to(sizeAt())].click() });
-  const findBox = () => vis("#s-addq") || vis("#m-q") || vis("#an-pl-q")
+  const findBox = () => vis("#s-addq") || vis("#m-q") || vis("#an-pl-q") || vis("#sy-q")
     || [...document.querySelectorAll(".in-search input")].find(seen);
   const chooser = () => [...document.querySelectorAll("[data-choose]")].find(seen);
   const edits = () => player() ? GridPlayer : !$("#tab-playlists").hidden ? C9Sets : null;
@@ -45,7 +45,8 @@ window.C9Cmd = (() => {
     undo: { can: () => inText() || !!edits()?.canUndo, run: () => inText() ? document.execCommand("undo") : edits().undo() },
     redo: { can: () => inText() || !!edits()?.canRedo, run: () => inText() ? document.execCommand("redo") : edits().redo() },
     find: { can: () => !!findBox(), run: () => { const b = findBox(); b.focus(); b.select(); } },
-    tabDownload: show("download"), tabPlaylists: show("playlists"), tabAnalyze: show("analyze"), tabStems: show("stems"), tabCatch: show("setid"),
+    tabDownload: show("download"), tabPlaylists: show("playlists"), tabAnalyze: show("analyze"),
+    tabStems: show("stems"), tabCatch: show("setid"), tabSync: show("sync"),
     history: { run: () => C9History.open(history[tab()]) },
     textBigger: text((n) => n + 1), textSmaller: text((n) => n - 1), textNormal: text(() => 0),
     themeLight: theme("light"), themeDark: theme("dark"), themeAuto: theme("auto"),
@@ -65,6 +66,7 @@ window.C9Cmd = (() => {
       if (confirm("Send this set to Serato DJ as a crate?\n\nSerato DJ must be closed while this runs. Undo takes the crate out again.")) vis("#s-serato")?.click();
     } },
     undoSerato: button(() => only("undo-serato")),
+    syncCheck: button(() => vis("#sy-go")),
     shortcuts: { run: () => openShortcuts() },
     help: { run: () => C9Help.open("help") }, news: { run: () => C9Help.open("news") },
     privacy: { run: () => C9Help.open("privacy") }, credits: { run: () => C9Help.open("credits") }, welcome: { run: () => C9Help.welcome() },

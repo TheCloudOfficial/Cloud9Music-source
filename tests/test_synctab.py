@@ -46,7 +46,8 @@ class Routes(SyncCase):
         self.web = app.app.test_client()
         self.eng = self.engine()
         patcher = mock.patch.dict(synctab.CTX, {
-            "engine": self.eng, "job": None, "past": ({}, []), "picked": set(), "exports": self.tmp / "exports",
+            "engine": self.eng, "job": None, "last": None, "past": ({}, []), "picked": set(),
+            "exports": self.tmp / "exports",
             "rekordbox_db": lambda: str(self.master)})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -205,6 +206,66 @@ class OneJob(Routes):
             job = self.finish()
         self.assertEqual((job["status"], job["message"]), ("cancelled", "Stopped. Nothing was changed."))
         self.assertEqual((self.root.read_bytes(), [song.read_bytes() for song in self.songs]), (self.before, songs))
+
+
+class Asked(Routes):
+    """Each job says what was asked for, and the last one that isn't a read stays until the next one ends."""
+    FIELDS = ("kind", "source", "file", "target", "selected", "tags", "destination_mode", "sync_id")
+
+    def asked(self, job):
+        return tuple(job[field] for field in self.FIELDS)
+
+    def test_what_each_job_was_for(self):
+        job = self.finish(self.post("catalog", {"source": "serato"}))
+        self.assertEqual(self.asked(job), ("catalog", "serato", None, None, None, None, None, None))
+        job = self.finish(self.post("preview", REVIEW | {"tags": False, "destination_mode": "new"}))
+        self.assertEqual(self.asked(job), ("preview", "rekordbox", None, "serato", ["p"], False, "new", None))
+        ident = self.result(job)["id"]
+        job = self.finish(self.post("apply", {"id": ident, "tags": False}))
+        self.assertEqual(self.asked(job), ("apply", None, None, "serato", None, False, None, ident))
+        job = self.finish(self.post("undo", {"id": ident}))
+        self.assertEqual(self.asked(job), ("undo", None, None, "serato", None, None, None, ident))
+
+    def test_what_an_export_was_for(self):
+        answer = self.post("export", {"source": "rekordbox", "selected": ["p"], "target": "m3u"}).get_json()
+        self.assertEqual(self.asked(self.look()["last"]),
+                         ("export", "rekordbox", None, "m3u", ["p"], None, None, None))
+        file = str(Path(answer["folder"]) / "Set.m3u8")
+        self.choose(file)
+        body = {"source": "file", "file": file, "target": "xml", "selected": None, "tags": True}
+        job = self.finish(self.post("preview", body))
+        self.assertEqual(self.asked(job), ("preview", "file", file, "xml", None, True, "replace", None))
+        ident = self.result(job)["id"]
+        self.post("export", {"id": ident})
+        self.assertEqual(self.asked(self.look()["last"]), ("export", None, None, "xml", None, None, None, ident))
+
+    def test_a_review_says_whether_it_has_cues(self):
+        for tags in (True, False):
+            self.assertIs(self.result(self.finish(self.post("preview", REVIEW | {"tags": tags})))["tags"], tags)
+
+    def test_a_review_outlives_any_number_of_reads(self):
+        self.assertIsNone(self.look()["last"])
+        review = self.finish(self.post("preview", REVIEW))
+        report = self.result(review)
+        for source in ("rekordbox", "serato"):
+            read = self.finish(self.post("catalog", {"source": source}))
+            self.assertEqual(self.look()["last"], review)
+            self.assertEqual(self.result(review), report)
+            self.assertIn("tree", self.result(read))
+
+    def test_a_finished_sync_stays_until_the_next_job_ends(self):
+        ident = self.result(self.finish(self.post("preview", REVIEW)))["id"]
+        sync = self.finish(self.post("apply", {"id": ident, "tags": True}))
+        release = self.hold("preview", {"status": "cancelled"})
+        self.post("preview", REVIEW)
+        self.started.wait(5)
+        state = self.look()
+        self.assertEqual((state["job"]["status"], state["last"]), ("running", sync))
+        self.assertEqual(self.result(sync)["status"], "complete")
+        release.set()
+        self.finish()
+        self.assertEqual(self.look()["last"]["status"], "cancelled")
+        self.refused(self.web.get(f"/api/sync/result?id={sync['id']}"), 404)
 
 
 class Refusals(Routes):
