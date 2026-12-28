@@ -34,6 +34,8 @@ import unicodedata
 import uuid
 from pathlib import Path
 
+import faults
+
 KEEP_BACKUPS = 3
 PHRASE_KIND = {"Intro": 1, "Up": 2, "Down": 3, "Chorus": 5, "Outro": 6}   # rekordbox's "high" phrase set
 OUR_CUES = ("Vocal", "Bar 1")                     # memory cue names this app owns (replaced on each send)
@@ -209,11 +211,41 @@ def _copy_in(d: Path, f: Path, n: int) -> list[str]:
     return [str(f), dst.name]
 
 
-def _finish_backup(d: Path, manifest: dict, data_dir: Path) -> None:
+def _mark_complete(d: Path, manifest: dict) -> None:
     manifest["complete"] = True
     (d / "manifest.json").write_text(json.dumps(manifest, indent=1))
+
+
+def _delete_backup(d: Path) -> None:
+    """The manifest goes first, so a backup that is only partly deleted is never offered to Undo."""
+    try:
+        (d / "manifest.json").unlink(missing_ok=True)
+    except OSError:
+        return
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def _log(e: Exception) -> str:
+    """`faults.report`, for when the full disk that caused `e` may stop the log being written too."""
+    try:
+        return faults.report(e)
+    except Exception:
+        return str(e)[:300] or faults.SORRY
+
+
+def _prune_backups(data_dir: Path) -> None:
     for old in list_backups(data_dir)[KEEP_BACKUPS:]:
-        shutil.rmtree(old["dir"], ignore_errors=True)
+        _delete_backup(Path(old["dir"]))
+
+
+def _restore(d: Path, manifest: dict) -> None:
+    db = Path(manifest["db"])
+    for extra in ("-wal", "-shm"):                  # a database without its old log must not pick up a new one
+        p = db.with_name(db.name + extra)
+        if p.exists() and not any(orig == str(p) for orig, _ in manifest["files"]):
+            p.unlink()
+    for orig, name in manifest["files"]:
+        shutil.copy2(d / "files" / name, orig)
 
 
 def undo(data_dir: Path, _allow_running: bool = False) -> dict:
@@ -225,14 +257,13 @@ def undo(data_dir: Path, _allow_running: bool = False) -> dict:
         raise SendError("There's nothing to undo.")
     b = backups[0]
     d = Path(b["dir"])
-    db = Path(b["db"])
-    for extra in ("-wal", "-shm"):                  # a database without its old log must not pick up a new one
-        p = db.with_name(db.name + extra)
-        if p.exists() and not any(orig == str(p) for orig, _ in b["files"]):
-            p.unlink()
-    for orig, name in b["files"]:
-        shutil.copy2(d / "files" / name, orig)
-    shutil.rmtree(d, ignore_errors=True)
+    try:
+        _restore(d, b)
+    except Exception as e:
+        reason = _log(e).rstrip(".")
+        raise SendError(f"Couldn't undo everything: {reason}. Your backup is still here, "
+                        "so try Undo again once that's fixed.") from e
+    _delete_backup(d)
     return {"restored": b["tracks"], "batch": b.get("batch"), "created": b.get("created")}
 
 
@@ -422,6 +453,7 @@ def send(items: list[dict], db_path: str, data_dir: Path, name: str, bar1_cue: b
     from gridjobs import cues_of
     sent_ids = _sent_ids(data_dir)                   # content id -> UUIDs of hot cues this app wrote
     cues_touched = False
+    sent_file = data_dir / "sent-hotcues.json"
     written: list[tuple[Path, bytes]] = []
     db = rbdb.MasterDatabase(path=str(db_path), db_dir=str(db_path.parent))
     db.playlist_xml = None        # playlists aren't touched, so leave rekordbox's playlist file alone
@@ -565,30 +597,49 @@ def send(items: list[dict], db_path: str, data_dir: Path, name: str, bar1_cue: b
         if report["sent"]:
             if rekordbox_running() and not _allow_running:     # comparing files can take a while
                 raise SendError("rekordbox was opened during the send, so nothing was changed. Quit it and send again.")
+            manifest["tracks"] = report["sent"]
+            if cues_touched and sent_file.exists():
+                manifest["files"].append(_copy_in(bdir, sent_file, len(manifest["files"])))
+            _mark_complete(bdir, manifest)          # before the commit, so Undo works whatever happens from here on
             db.commit()
     except Exception:
         if db.session is not None:
             db.session.rollback()
         _close(db)
-        shutil.rmtree(bdir, ignore_errors=True)
+        _delete_backup(bdir)
         raise
-    _close(db)
     if not report["sent"]:
-        shutil.rmtree(bdir, ignore_errors=True)
+        _close(db)
+        _delete_backup(bdir)
         report["backup"] = None
         return report
-    # Database saved: now the analysis files (each written to a temp file, then moved into place).
-    for f, data in written:
-        tmp = f.with_name(f.name + ".c9tmp")
-        tmp.write_bytes(data)
-        tmp.replace(f)
-    manifest["tracks"] = report["sent"]
     if cues_touched:
-        f = data_dir / "sent-hotcues.json"
-        if f.exists():
-            manifest["files"].append(_copy_in(bdir, f, len(manifest["files"])))   # undo puts the old list back
-        tmp = f.with_name(f.name + ".c9tmp")                # never a half-written list, even if the app quits now
-        tmp.write_text(json.dumps(sent_ids))
-        tmp.replace(f)
-    _finish_backup(bdir, manifest, data_dir)
+        written.append((sent_file, json.dumps(sent_ids).encode()))
+    # Database saved: now the other files (each written to a temp file, then moved into place).
+    try:
+        _close(db)
+        for f, data in written:
+            tmp = f.with_name(f.name + ".c9tmp")
+            tmp.write_bytes(data)
+            tmp.replace(f)
+    except Exception as e:
+        try:
+            for f, _ in written:                    # first, to free the room the restore may need
+                f.with_name(f.name + ".c9tmp").unlink(missing_ok=True)
+            if rekordbox_running() and not _allow_running:     # replacing an open database can damage it
+                _log(e)
+                raise SendError("Couldn't finish writing to rekordbox, and some changes are still there. "
+                                "Quit rekordbox, then use Undo.") from e
+            _restore(bdir, manifest)
+        except SendError:
+            raise
+        except Exception as again:
+            _log(e)
+            _log(again)
+            raise SendError("Couldn't finish writing to rekordbox, and some changes are still there. "
+                            "Use Undo once there's room on the disk.") from again
+        _delete_backup(bdir)
+        reason = _log(e).rstrip(".")
+        raise SendError(f"Couldn't finish writing to rekordbox: {reason}. Your library is as it was.") from e
+    _prune_backups(data_dir)
     return report
