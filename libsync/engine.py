@@ -235,7 +235,12 @@ def record_copy(job, record):
 
 
 class Engine:
-    def __init__(self, state_dir: Path, app_version: str, process_check: Callable = require_apps_closed):
+    def __init__(self, state_dir: Path, app_version: str, process_check: Callable = require_apps_closed,
+                 song_written: Callable[[str, dict, dict], None] | None = None):
+        """song_written(path, before, after) gets a song's file stamps as soon as its tags were written or put back.
+
+        Undo may repeat one, because a crash can come between a write and its call.
+        """
         self.state_dir = Path(state_dir).resolve()
         durable_mkdir(self.state_dir)
         self.state_dir.chmod(0o700)
@@ -244,6 +249,7 @@ class Engine:
         lock.touch(mode=0o600)
         self.app_version = app_version
         self.process_check = process_check
+        self.song_written = song_written
         self.lock = OperationLock(lock)
         self.stop_requested = threading.Event()
         self.status = {'status': 'idle', 'message': 'Ready to read your libraries.'}
@@ -251,6 +257,15 @@ class Engine:
 
     def request_stop(self) -> None:
         self.stop_requested.set()
+
+    def _tell_written(self, path, before):
+        try:
+            after = file_stamp(path)
+            if self.song_written and before and after and not same_data(before, after):
+                self.song_written(path, before, after)
+        except Exception:
+            # The song is written either way, and the rest of the work must go on.
+            pass
 
     def catalog(self, settings: Settings, source) -> list[dict]:
         with self._exclusive():
@@ -648,6 +663,7 @@ class Engine:
                 atomic_json(record_path, record)
                 try:
                     write_tags(path, new, stamp, copy=record_copy(job, record), before_replace=self.process_check)
+                    self._tell_written(path, stamp)
                     record['status'] = 'written'
                 finally:
                     record['after'] = file_stamp(path)
@@ -988,6 +1004,8 @@ class Engine:
             held = held_tags(song)
             if held not in (old, new):
                 raise problem if problem and held is None else changed_after_sync(song)
+            for earlier in (entry['stamp'], record.get('after')):
+                self._tell_written(record['path'], earlier)
             if held == new:
                 if problem:
                     raise problem
@@ -1039,6 +1057,7 @@ class Engine:
                 if problem or isinstance(error, SongChanged):
                     raise changed_after_sync(song) from error
                 raise
+            self._tell_written(record['path'], stamp)
             if not journal.get('restore_started'):
                 journal['restore_started'] = True
                 atomic_json(job / 'journal.json', journal)

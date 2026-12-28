@@ -564,6 +564,82 @@ class CutOff(RecoveryCase):
         self.assertPutBack()
 
 
+class SongWritten(RecoveryCase):
+    """The callback that tells the app about each song whose size and date changed."""
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.stamps = [safety.file_stamp(song) for song in self.songs]
+
+    def told(self, *args):
+        self.calls.append(args)
+        self.assertEqual(safety.file_stamp(args[0]), args[2])
+
+    def engine(self, song_written=None):
+        return Engine(self.state, '1.2.3', process_check=lambda: None, song_written=song_written or self.told)
+
+    def assertFollowed(self, *songs):
+        """The calls lead from each song's first stamp to the one it has now."""
+        for index in songs:
+            stamp = self.stamps[index]
+            for path, before, after in self.calls:
+                if path == str(self.songs[index]) and before == stamp:
+                    stamp = after
+            self.assertEqual(stamp, safety.file_stamp(self.songs[index]))
+
+    def test_each_song_is_told_before_the_next_is_written(self):
+        order, real = [], module.write_tags
+
+        def write(path, *args, **options):
+            order.append(('write', path))
+            real(path, *args, **options)
+
+        self.patch('libsync.engine.write_tags', write)
+        songs = [str(song) for song in self.songs[:2]]
+        self.sync(self.engine(lambda path, *_: order.append(('told', path))))
+        self.assertEqual(order, [(step, song) for song in songs for step in ('write', 'told')])
+
+    def test_a_sync_and_its_undo(self):
+        engine = self.engine()
+        report = self.sync(engine)
+        self.assertEqual([call[0] for call in self.calls], [str(song) for song in self.songs[:2]])
+        self.assertFollowed(0, 1)
+        engine.restore(report['id'])
+        self.assertFollowed(0, 1)
+
+    def test_a_rollback(self):
+        self.fail_install()
+        engine = self.engine()
+        report = engine.preview(self.settings, None)
+        with self.assertRaisesRegex(SyncError, 'were put back'):
+            engine.apply(report['id'], tags=True)
+        self.assertFollowed(0, 1)
+        self.assertPutBack()
+
+    def test_an_undo_after_a_crash(self):
+        for stage, action in (('replaced', 'apply'), ('in write', 'apply'), ('undo replaced', 'restore')):
+            with self.subTest(stage=stage):
+                self.tearDown()
+                self.setUp()
+                engine = self.engine()
+                report = self.sync(engine) if action == 'restore' else engine.preview(self.settings, None)
+                self.crash(report['id'], stage, action)
+                self.engine().restore(report['id'])
+                self.assertFollowed(0, 1)
+                self.assertPutBack()
+
+    def test_an_error_in_it_stops_nothing(self):
+        def fail(*args):
+            self.calls.append(args)
+            raise OSError('database is locked')
+
+        engine = self.engine(fail)
+        report = self.sync(engine)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(engine.restore(report['id'])['status'], 'restored')
+        self.assertPutBack()
+
+
 class Backups(RecoveryCase):
     def test_no_music_file_is_copied_moved_or_added(self):
         engine = self.engine()

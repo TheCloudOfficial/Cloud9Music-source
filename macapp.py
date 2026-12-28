@@ -264,7 +264,8 @@ def close_window() -> bool:
 # ------------------------------------------------------------ done: a notification, and a bar on the Dock icon meanwhile
 LONG = 30        # seconds: anything quicker isn't worth a notification
 DONE = {"download": "Your downloads have finished", "song analysis": "Your song analysis has finished",
-        "stem split": "Your stem split has finished", "set scan": "Your set scan has finished"}
+        "stem split": "Your stem split has finished", "set scan": "Your set scan has finished",
+        "library sync": "The Sync tab has finished"}
 
 
 class Watch:

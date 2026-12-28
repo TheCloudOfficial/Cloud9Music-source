@@ -410,6 +410,7 @@ import history  # noqa: E402
 import genres  # noqa: E402
 import lyrics  # noqa: E402
 import serato  # noqa: E402
+import synctab  # noqa: E402
 import beta  # noqa: E402
 import crashes  # noqa: E402
 import appupdate  # noqa: E402
@@ -503,7 +504,7 @@ def done_writing(_err=None):
 
 def writing() -> bool:
     """Changing music files or a DJ library: stopping halfway could leave them half changed."""
-    return bool(_writing) or any(b["status"] == "writing tags" for b in list(GRIDS.batches.values()))
+    return bool(_writing) or synctab.writing() or any(b["status"] == "writing tags" for b in list(GRIDS.batches.values()))
 
 
 def running_work(background: bool = False) -> dict:
@@ -516,7 +517,7 @@ def running_work(background: bool = False) -> dict:
                      + sum(j["status"] == "resolving" for j in downloader.jobs.values()))
     work = {"download": downloads, "song analysis": sum(it["status"] not in ("done", "error", "missing", "cancelled")
                                                        for b in list(GRIDS.batches.values()) for it in b["items"]),
-            "stem split": going(stems.CTX["jobs"]), "set scan": going(setid.CTX["jobs"])}
+            "stem split": going(stems.CTX["jobs"]), "set scan": going(setid.CTX["jobs"]), "library sync": int(synctab.busy())}
     if background:
         work["other"] = len(ANALYZER.pending) + len(lyrics.CTX.get("pending", []))
     return {k: n for k, n in work.items() if n}
@@ -533,7 +534,7 @@ def work_left() -> float:
     for jobs in (stems.CTX["jobs"], setid.CTX["jobs"]):
         left += sum(1 - min(1, j.get("progress") or 0) for j in list(jobs.values())
                     if j["status"] not in ("done", "error", "cancelled"))
-    return left
+    return left + synctab.busy()
 
 
 def download_rows(days: int | None = None) -> list[dict]:
@@ -663,7 +664,10 @@ GENRES = genres.GenreService(STORE, RES / "models" / "genre", str(VENV_BIN / "ff
                              lambda: (lib_state["lib"], lib_state["status"]))     # the loaded library, no reload
 ANALYZER.on_done = GENRES.consider
 # Explicit / Clean for each new download: vocals separated, then Whisper listens (lyrics.py).
-serato.tagged = GRIDS.store.file_changed
+serato.tagged = synctab.tagged = GRIDS.store.file_changed
+# Sync tab (synctab.py): playlists, cues and beat grids between rekordbox, Serato DJ 4 and playlist files.
+synctab.init(app, data_dir=DATA_DIR, app_version=APP_VERSION, exports=SETS_DIR / "Sync",
+             rekordbox_db=lambda: next((d["path"] for d in rekordbox.rekordbox_databases() if d["exists"]), None))
 lyrics.init(store=STORE, analyzer=ANALYZER, data_dir=DATA_DIR, tagged=GRIDS.store.file_changed,
             enabled=lambda: load_settings().get("lyrics_check", True))
 # History by date (Download, Set builder, Stems, Cloud Catch).
