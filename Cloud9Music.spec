@@ -30,11 +30,11 @@ a = Analysis(
     pathex=[str(ROOT)],
     # Analyse every yt-dlp module so all of its dependencies (requests, sqlite3 for browser
     # cookies, Cryptodome, websockets, ...) are bundled.
-    hiddenimports=collect_submodules("yt_dlp") + collect_submodules("yt_dlp_ejs") + [
+    hiddenimports=collect_submodules("yt_dlp") + collect_submodules("yt_dlp_ejs") + collect_submodules("libsync") + [
         "brotli", "certifi", "mutagen", "Cryptodome", "requests", "urllib3", "websockets",
         "sqlite3", "compileall", "webview.platforms.cocoa", "analysis", "rekordbox", "setbuilder", "filefinder", "version", "energy_model",
         "beatgrid", "gridjobs", "analyze_tab", "macapp", "commands", "structure", "structure_models", "waveform", "grid_models", "pacing", "rbsend",
-        "mediain", "stems", "setid", "soundmatch", "streamlinks", "history", "genres", "genresound", "hotcues", "downloader", "faults", "serato", "seratotags", "beta", "crashes", "appupdate", "backup", "ratetest", "lyrics", "huggingface_hub", "torch", "yaml", "safetensors", "aiohttp", "aiohttp_retry",
+        "mediain", "stems", "setid", "soundmatch", "streamlinks", "history", "genres", "genresound", "hotcues", "downloader", "faults", "serato", "seratotags", "synctab", "beta", "crashes", "appupdate", "backup", "ratetest", "lyrics", "huggingface_hub", "torch", "yaml", "safetensors", "aiohttp", "aiohttp_retry",
     ] + ess_hidden + rb_hidden + sc_hidden + dm_hidden + sz_hidden + szc_hidden + fw_hidden + ct_hidden + tk_hidden,
     datas=[(str(ROOT / "static"), "static"), (str(STAGE / "pylib"), "pylib"), (str(ROOT / "models"), "models")]
           + ess_datas + rb_datas + sc_datas + dm_datas + sz_datas + szc_datas + fw_datas + ct_datas + tk_datas,

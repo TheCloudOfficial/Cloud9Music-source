@@ -3,7 +3,8 @@
 window.C9Help = (() => {
   const dlg = $("#help"), body = $("#help-body"), nav = $("#help-nav"), q = $("#help-q");
   const pages = {};
-  const TOPIC = { download: "downloading-music", playlists: "building-a-set", analyze: "analyze-prep-tab-what-you-can-analyze", stems: "stems", setid: "cloud-catch" };
+  const TOPIC = { download: "downloading-music", playlists: "building-a-set", stems: "stems", setid: "cloud-catch",
+                  analyze: "analyze-prep-tab-what-you-can-analyze", sync: "syncing-your-libraries" };
   let shown = "";
 
   async function page(name) {                      // split into one section per topic, so searching can hide the others

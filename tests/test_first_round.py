@@ -112,6 +112,15 @@ class FirstRound(unittest.TestCase):
             self.assertIn(f'"{kind}"', src)
         self.assertEqual(app.work_left(), 0)
 
+    def test_a_long_library_sync_says_when_it_ends(self):
+        w = macapp.Watch()
+        with mock.patch.dict(app.synctab.CTX, {"job": {"status": "running", "kind": "preview"}}):
+            self.assertEqual(app.work_left(), 1)
+            self.assertEqual(w.step(app.running_work(), app.work_left(), 0), ([], 0.0))
+        self.assertEqual(app.work_left(), 0)
+        ended, bar = w.step(app.running_work(), app.work_left(), 40)
+        self.assertEqual(([macapp.DONE[kind] for kind in ended], bar), (["The Sync tab has finished"], None))
+
     def test_the_help_pages(self):
         topics = re.findall(r': "([a-z-]+)"', re.search(r"const TOPIC = .*", (ROOT / "static/help.js").read_text()).group(0))
         topics.append("results-and-the-player")

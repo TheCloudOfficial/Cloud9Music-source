@@ -224,21 +224,33 @@
   };
 
   // ---- Serato DJ: a crate under "Cloud9Music", with Undo
+  let seratoUndo = null;   // one button only, because Undo always takes back the newest send
   async function sendSerato(body, where) {
     let box = where.querySelector(":scope > .serato-out");
     if (!box) { box = document.createElement("div"); box.className = "exported serato-out"; where.appendChild(box); }
+    const earlier = box.querySelector("[data-serato-undo]");
+    const keep = (undo) => { if (undo && undo === seratoUndo) box.append(" ", undo); };
+    const failed = (err, undo) => { box.innerHTML = `<span class="t-err">${esc(err.message)}</span>`; keep(undo); };
     box.textContent = "Sending to Serato…";
     try {
       const r = await api("/api/serato/crate", body);
-      box.innerHTML = `Sent to Serato: crate <b>${esc(r.crate)}</b> with ${r.songs} song${r.songs === 1 ? "" : "s"}${
-        r.added ? ` (${r.added} new to Serato's library)` : ""}, on ${esc(r.libraries.join(" and "))}. Open Serato DJ to see it.${
-        r.missing.length ? ` <span class="warnx">${r.missing.length} not sent: the file isn't on this Mac or a connected drive.</span>` : ""}
-        <button class="link" data-serato-undo>Undo</button>`;
-      box.querySelector("[data-serato-undo]").onclick = async () => {
-        try { await api("/api/serato/undo", {}); box.textContent = "Undone: Serato is back as it was."; }
-        catch (err) { box.innerHTML = `<span class="t-err">${esc(err.message)}</span>`; }
+      const reasons = {};
+      for (const s of r.skipped) reasons[s.why] = (reasons[s.why] || 0) + 1;
+      box.innerHTML = `${r.backup ? "Sent to Serato" : "Already in Serato, so nothing changed"}: crate <b>${esc(r.crate)}</b> with ${r.songs} song${r.songs === 1 ? "" : "s"}${
+        r.added ? ` (${r.added} new to Serato's library)` : ""}, on ${esc(r.libraries.join(" and "))}.${r.note ? ` ${esc(r.note)}` : ""} Open Serato DJ to see it.${r.backup ? " If you want to undo this, do it before you open Serato DJ." : ""}${
+        Object.entries(reasons).map(([why, n]) => ` <span class="warnx">${n} not sent: ${esc(why)}.</span>`).join("")}
+        ${r.backup ? '<button class="link" data-serato-undo>Undo</button>' : ""}`;
+      if (!r.backup) return keep(earlier);
+      if (seratoUndo) seratoUndo.remove();
+      const undo = seratoUndo = box.querySelector("[data-serato-undo]");
+      undo.onclick = async () => {
+        undo.disabled = true;   // a second click would take back the send before this one
+        try {
+          const u = await api("/api/serato/undo", {});
+          box.innerHTML = `Undone: <b>${esc(u.undone)}</b>. Serato is back as it was before that send.`;
+        } catch (err) { undo.disabled = false; failed(err, undo); }
       };
-    } catch (err) { box.innerHTML = `<span class="t-err">${esc(err.message)}</span>`; }
+    } catch (err) { failed(err, earlier); }
   }
 
   $("#m-list").addEventListener("click", async (e) => {

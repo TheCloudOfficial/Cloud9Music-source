@@ -320,5 +320,12 @@ Patch notes (every change bumps the last number; the user guide's "Patch notes" 
         from song to song
         Hot cues use rekordbox's own pad colors, and the color picker shows those and bright green instead of 62 colors.
         Cues you placed or changed keep their place and color
+1.2     New Sync tab: send rekordbox playlists to Serato DJ 4 with their cues and beat grids, turn Serato DJ crates into an
+        XML file for rekordbox, read a playlist file (M3U, M3U8 or XML) and save playlists as M3U8 files. You see what
+        will change before anything is written, and can undo a sync until Serato DJ changes its library
+        Send to Serato makes its crates in Serato DJ 4's own library. Songs on a drive are skipped there for now; with an
+        older Serato DJ they still go into the drive's library
+        Fix: sending to Serato keeps a track's color and Flips, and Undo restores every file it can
+        Fix: Undo works after a send to rekordbox that failed halfway
 """
 APP_VERSION = "1.1.3"
