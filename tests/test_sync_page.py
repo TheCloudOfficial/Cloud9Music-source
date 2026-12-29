@@ -998,10 +998,12 @@ ANALYZE_JS = (ROOT / "static" / "analyze.js").read_text(encoding="utf-8")
 ANALYZE_PAGE = r"""
 const els = {};
 const el = () => ({ value: "", options: [], dataset: {}, on: {}, innerHTML: "",
-                    addEventListener(type, f) { this.on[type] = f; }, add() {}, scrollIntoView() {} });
+                    addEventListener(type, f) { this.on[type] = f; }, add() {}, scrollIntoView() {}, children: [],
+                    insertBefore(card) { this.children = [card]; }, append(card) { this.children = [card]; } });
 const $ = (s) => els[s] ||= el();
-const document = { querySelector: $, querySelectorAll: () => [], addEventListener() {} };
-const window = {}, GridPlayer = {}, confirm = () => true, esc = (s) => String(s);
+const document = { createElement: () => ({ ...el(), children: [el(), el(), el()] }), querySelector: $, querySelectorAll: () => [], addEventListener() {} };
+class IntersectionObserver { observe() {} unobserve() {} disconnect() {} }
+const window = { addEventListener() {} }, GridPlayer = {}, confirm = () => true, esc = (s) => String(s);
 const batch = { id: "b", name: "Set", status: "done", counts: {}, options: {}, source: { label: "Set" } };
 let undo;
 const api = async (path) => {
@@ -1013,7 +1015,7 @@ const click = async () => {
   const card = { dataset: { batch: "b" } }, button = { dataset: { act: "undo-serato" } };
   await $("#an-batches").on.click({ target: { closest: (s) => s === "[data-act]" ? button : card } });
   for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r));
-  return /role="status">([^<]*)</.exec($("#an-batches").innerHTML)[1];
+  return /role="status">([^<]*)</.exec($("#an-batches").children[0].children[0].innerHTML)[1];
 };
 """
 

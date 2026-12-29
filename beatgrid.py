@@ -771,12 +771,10 @@ def _bar_phase_rules(g: Grid, t0: float, t1: float, low: np.ndarray, flux: np.nd
 # ----------------------------------------------------------- boundaries
 def analyze(path: str, options: dict | None = None) -> dict:
     """Analyze one file. Runs in a worker process."""
-    import essentia
+    import audiofile
     import essentia.standard as es
-    essentia.log.infoActive = False
-    essentia.log.warningActive = False
     o = normalize_options(options)
-    audio = es.MonoLoader(filename=path, sampleRate=SR)()
+    audio = audiofile.load(path, SR)
     duration = len(audio) / SR
     out: dict = {"duration": round(duration, 2), "mode": o["mode"], "engine": ENGINE_VERSION}
     if duration < 5:

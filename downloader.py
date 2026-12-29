@@ -127,12 +127,20 @@ def new_track(job_id: str, url: str, title: str, folder: Path) -> dict:
     return t
 
 
+def disk_full(msg: str) -> bool:
+    """SQLite and yt-dlp don't always say so: then a disk with next to nothing free is the reason."""
+    m = msg.lower()
+    return any(x in m for x in ("no space left on device", "database or disk is full")) or (
+        any(x in m for x in ("unable to open database file", "conversion failed"))
+        and shutil.disk_usage(WORK_DIR.parent).free < 20_000_000)
+
+
 def friendly_error(msg: str, site: bool = True) -> str:
     """One plain sentence. `site` False: the audio is a file of the user's, so no site can be to blame."""
     m = msg.lower()
     if any(x in m for x in ("failed to resolve", "nodename nor servname", "network is unreachable", "no route to host")):
         return "No internet connection. Check it, then Retry."
-    if "no space left on device" in m:
+    if disk_full(msg):
         return "The disk is full. Free up some space, then Retry."
     if "operation not permitted" in m:                # macOS, not the folder's own permissions ("permission denied")
         return ("macOS isn't letting Cloud9Music use this folder. Allow it in System Settings › Privacy & Security › "
@@ -157,7 +165,7 @@ def friendly_error(msg: str, site: bool = True) -> str:
         return "The site changed. Click Update downloader, then Retry."
     if "error 403" in m:
         return "The site refused this download. Click Update downloader, then Retry."
-    if "unsupported url" in m:
+    if "unsupported url" in m or "no suitable extractor" in m:
         return "That link isn't supported. Paste a link to a song, playlist, set or album."
     return msg.replace("ERROR: ", "").strip()[:300]
 
@@ -194,7 +202,7 @@ LIMIT_RETRIES = 40   # a track waits out this many site pauses before it's marke
 NET_RETRIES = 3
 NETWORK_HICCUPS = ("timed out", "timeout", "connection reset", "connection aborted", "remote end closed",
                    "temporarily unavailable", "temporary failure in name resolution", "connection refused",
-                   "incompleteread", "http error 500", "http error 502", "http error 503", "http error 504",
+                   "incompleteread", "more expected", "http error 500", "http error 502", "http error 503", "http error 504",
                    "below throttle limit")                       # a stalled download: fetched again with a fresh link
 
 

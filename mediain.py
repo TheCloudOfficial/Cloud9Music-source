@@ -43,6 +43,9 @@ def init(app, *, data_dir: Path, ffmpeg: str, new_ydl, base_opts, file_index, li
 
 
 # ------------------------------------------------------------------ helpers used by the tabs
+GONE = "The file isn't there any more (moved, renamed, or its drive was unplugged)."
+
+
 def is_link(url: str) -> bool:
     return bool(LINK_RE.match((url or "").strip()))
 

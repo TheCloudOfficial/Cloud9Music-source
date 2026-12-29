@@ -20,7 +20,11 @@ cp "$(readlink -f .venv/bin/deno)" build/stage/bin/deno
 chmod +x build/stage/bin/*
 
 echo "→ Drawing icon..."
-.tools/bin/uv run -q --no-project --python "$PY" --with pillow python make_icon.py build/icon.icns   # Pillow only draws the icon: it never goes into the app
+# Pillow only draws the icon: it never goes into the app. Pinned and checked like the packages in requirements.txt.
+PILLOW_PIN="pillow==13.0.0 --hash=sha256:fc481f742ccda20e9ed760b8f978dff50f2a4e9bc253ac167fb0a05b0783ef52"
+rm -rf build/icon-tools
+.tools/bin/uv pip install -q --python "$PY" --target build/icon-tools --no-deps --only-binary :all: --require-hashes -r <(echo "$PILLOW_PIN")
+PYTHONPATH=build/icon-tools $PY make_icon.py build/icon.icns
 
 echo "→ Building app (takes a minute or two)..."
 .venv/bin/pyinstaller --noconfirm --clean --log-level WARN \

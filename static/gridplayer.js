@@ -142,7 +142,10 @@ window.GridPlayer = (() => {
     $("#gp-tools").setAttribute("aria-expanded", on);
   }
   // the row of the track that's playing, scrolled clear of the player
-  const rowPlay = () => document.querySelector(`[data-batch="${CSS.escape(P.bid)}"] .an-play[data-i="${P.i}"]`);
+  const rowPlay = () => {
+    window.C9Analyze.drawSong(P.bid, P.i);
+    return document.querySelector(`[data-batch="${CSS.escape(P.bid)}"] .an-play[data-i="${P.i}"]`);
+  };
   function showRow() {
     const row = rowPlay()?.closest("tr");
     if (!row?.checkVisibility()) return;
@@ -310,6 +313,10 @@ window.GridPlayer = (() => {
   // ------------------------------------------------------------ hot cues
   const cues = () => P.t.cues || [];
   const cueOf = (pad) => cues().find((c) => c.pad === pad);
+  const padColor = (pad) => {                          // rekordbox's own color for that pad
+    const { color, rgb } = P.palette.find((x) => x.pad === pad) || { color: 22, rgb: rgbOf(22) };
+    return { color, rgb };
+  };
   const rgbOf = (col) => (P.palette.find((x) => x.color === col) || {}).rgb || "#28e214";
   function setCues(next, before) {
     if (before) pushUndo({ cues: before });
@@ -393,7 +400,7 @@ window.GridPlayer = (() => {
     } else {
       if (!P.grid && !P.buf) return;
       const before = cues().map((x) => ({ ...x }));
-      setCues([...before.map((x) => ({ ...x })), { pad, start: cueSnap(now(), e && e.altKey), name: "", color: 22, rgb: rgbOf(22) }], before);
+      setCues([...before.map((x) => ({ ...x })), { pad, start: cueSnap(now(), e && e.altKey), name: "", ...padColor(pad) }], before);
       P.cueSel = pad;
     }
     renderPads();
@@ -436,7 +443,7 @@ window.GridPlayer = (() => {
       const nm = $("#gp-ce-name");
       if (document.activeElement !== nm) nm.value = sel.name || "";
       $("#gp-ce-colors").innerHTML = P.palette.map((x) => `<button class="gp-sw ${x.color === sel.color ? "on" : ""}" data-col="${x.color}"
-          role="radio" aria-checked="${x.color === sel.color}" style="background:${x.rgb}" title="Color ${x.color}" aria-label="Color ${x.color}"></button>`).join("");
+          role="radio" aria-checked="${x.color === sel.color}" style="background:${x.rgb}" title="${x.name}" aria-label="${x.name}"></button>`).join("");
     }
   }
   function loopShort(c) {

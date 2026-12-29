@@ -49,6 +49,22 @@ class GridEdits(unittest.TestCase):
         self.assertEqual([(p["start"], p["beat"]) for p in r["phrases"]], [(0.21, 1), (16.21, 33)])
         self.assertEqual((r["vocals"][0]["start"], r["vocals"][0]["end"]), (16.21, 32.21))
 
+    def test_only_tracks_that_changed_are_sent_again(self):
+        view = lambda since: self.b.view("b", since=since)      # noqa: E731
+        self.b.batches["b"] |= {k: None for k in ("name", "source", "created", "finished", "tags", "export")}
+        items = self.b.batches["b"]["items"]
+        items += [{"i": 1, "title": "Two", "status": "queued"}, {"i": 2, "title": "Three", "status": "queued"}]
+        first = view(0)
+        self.assertEqual([t["i"] for t in first["items"]], [0, 1, 2])
+        self.assertEqual(view(first["rev"])["items"], [])
+        items[1]["status"] = "analyzing"
+        second = view(first["rev"])
+        self.assertEqual([(t["i"], t["status"]) for t in second["items"]], [(1, "analyzing")])
+        self.edit(start=0.21)                                   # an edit counts as a change
+        self.assertEqual([t["i"] for t in view(second["rev"])["items"]], [0])
+        self.assertEqual([t["i"] for t in view(first["rev"])["items"]], [0, 1])     # a page that missed one gets both
+        self.assertEqual(len(view(0)["items"]), 3)
+
     def test_nudges_that_add_up_are_worked_out_again(self):
         for start in (0.21, 0.22, 0.23):
             self.edit(start=start)

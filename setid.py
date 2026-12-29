@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import unicodedata
@@ -118,13 +119,17 @@ _SAVE_LOCK = threading.Lock()
 
 def _save() -> None:
     """Saved from several threads (the set being listened to, Cancel, Remove, lookups). One at a time: two saves at
-    once shared setid.tmp, and the second found it already moved into place (FileNotFoundError)."""
+    once shared setid.tmp, and the second found it already moved into place (FileNotFoundError). A save that fails
+    (a full disk) never stops a scan: the list is in memory and goes with the next save."""
     with _SAVE_LOCK:
         with CTX["lock"]:
             data = json.dumps(list(CTX["jobs"].values()))
         tmp = CTX["file"].with_suffix(".tmp")
-        tmp.write_text(data)
-        tmp.replace(CTX["file"])
+        try:
+            tmp.write_text(data)
+            tmp.replace(CTX["file"])
+        except OSError as e:
+            sys.stderr.write(f"The Cloud Catch list wasn't saved: {e}\n")
 
 
 def _load() -> None:
@@ -317,6 +322,8 @@ async def _recognise(j: dict, path: str, duration: float) -> None:
             _set(j, stage=label)
             data = await asyncio.to_thread(_clip_wav, path, start)
             if not data:
+                if not os.path.isfile(path):      # not a quiet spot: keep what was heard, so Try again goes on from here
+                    raise RuntimeError(mediain.GONE)
                 break
             try:
                 r = await asyncio.wait_for(shazam.recognize(data), 25)
@@ -608,7 +615,7 @@ def _work(j: dict) -> None:
         src["path"] = path
         _save()
     elif not path or not os.path.isfile(path):
-        raise RuntimeError("The file isn't there any more (moved, renamed, or its drive was unplugged).")
+        raise RuntimeError(mediain.GONE)
     if not j.get("duration"):
         _set(j, duration=mediain.duration_of(path))
     if not j.get("title"):

@@ -12,6 +12,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -45,13 +46,17 @@ _SAVE_LOCK = threading.Lock()
 
 
 def _save_jobs() -> None:
-    """One save at a time: the worker and the buttons save from different threads, and two at once share stems.tmp."""
+    """One save at a time: the worker and the buttons save from different threads, and two at once share stems.tmp.
+    A save that fails (a full disk) never stops the worker: the list is in memory and goes with the next save."""
     with _SAVE_LOCK:
         with CTX["lock"]:
             data = [dict(j) for j in CTX["jobs"].values()]
         tmp = CTX["file"].with_suffix(".tmp")
-        tmp.write_text(json.dumps(data))
-        tmp.replace(CTX["file"])
+        try:
+            tmp.write_text(json.dumps(data))
+            tmp.replace(CTX["file"])
+        except OSError as e:
+            sys.stderr.write(f"The stems list wasn't saved: {e}\n")
 
 
 def _load_jobs() -> None:
@@ -162,16 +167,14 @@ def _safe(name: str) -> str:
 
 
 def _write(arr, dest: Path, fmt: str, meta: dict) -> None:
-    ext, codec = FORMATS[fmt]
+    codec = FORMATS[fmt][1]
     cmd = [CTX["ffmpeg"], "-v", "error", "-y", "-f", "f32le", "-ar", "44100", "-ac", "2", "-i", "-"] + codec
     for k, v in meta.items():
         if v:
             cmd += ["-metadata", f"{k}={v}"]
-    tmp = dest.with_name(dest.stem + ".part." + ext)
-    r = subprocess.run(cmd + [str(tmp)], input=arr.T.astype("float32").tobytes(), capture_output=True)
+    r = subprocess.run(cmd + [str(dest)], input=arr.T.astype("float32").tobytes(), capture_output=True)
     if r.returncode != 0:
         raise RuntimeError("Couldn't save a stem: " + r.stderr.decode(errors="ignore").strip()[-200:])
-    tmp.replace(dest)
 
 
 def _run(j: dict) -> None:
@@ -187,7 +190,7 @@ def _run(j: dict) -> None:
         _set(j, title=t or info.get("title") or j["title"], artist=a or j["artist"],
              page_url=info.get("webpage_url") or src["url"])
     elif not path or not os.path.isfile(path):
-        raise RuntimeError("The file isn't there any more (moved, renamed, or its drive was unplugged).")
+        raise RuntimeError(mediain.GONE)
     if not j["title"]:
         a, t = mediain.title_from_path(path)
         _set(j, title=t, artist=a)
@@ -196,13 +199,9 @@ def _run(j: dict) -> None:
     if j["mode"] == "2":
         parts = {"vocals": parts["vocals"], "instrumental": parts["drums"] + parts["bass"] + parts["other"]}
     base = _safe(f"{j['artist']} - {j['title']}" if j["artist"] else j["title"])
-    out = CTX["out_root"] / base
-    if out.exists() and not (j.get("out_dir") == str(out)):
-        n = 2
-        while (CTX["out_root"] / f"{base} ({n})").exists():
-            n += 1
-        out = CTX["out_root"] / f"{base} ({n})"
-    out.mkdir(parents=True, exist_ok=True)
+    made = CTX["work"] / j["id"] / "stems"     # put together here; the Stems folder only gets a finished song
+    shutil.rmtree(made, ignore_errors=True)    # left over if the app quit during the last try
+    made.mkdir(parents=True)
     peaks = _peaks(parts)
     stems = {}
     order = ["vocals", "instrumental"] if j["mode"] == "2" else ["vocals", "drums", "bass", "other"]
@@ -210,10 +209,21 @@ def _run(j: dict) -> None:
         if _cancelled(j):
             raise KeyboardInterrupt("cancelled")
         _set(j, stage=f"Saving {STEM_NAMES[name].lower()}…", progress=round(0.9 + 0.1 * i / len(order), 3))
-        dest = out / f"{base} ({STEM_NAMES[name]}).{FORMATS[j['format']][0]}"
+        dest = made / f"{base} ({STEM_NAMES[name]}).{FORMATS[j['format']][0]}"
         _write(parts[name], dest, j["format"], {"title": f"{j['title']} ({STEM_NAMES[name]})", "artist": j["artist"],
                                                  "comment": "Stem made with Cloud9Music"})
-        stems[name] = str(dest)
+        stems[name] = dest.name
+    out, n = CTX["out_root"] / base, 1
+    while out.exists():
+        n += 1
+        out = CTX["out_root"] / f"{base} ({n})"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.move(made, out)
+    except OSError:                            # the Stems folder is on another drive, which is full or gone
+        shutil.rmtree(out, ignore_errors=True)
+        raise
+    stems = {name: str(out / f) for name, f in stems.items()}
     _set(j, status="done", progress=1.0, stage=None, out_dir=str(out), stems=stems, peaks=peaks,
          length=round(next(iter(parts.values())).shape[1] / 44100, 2), secs=round(time.time() - t0, 1))
 
