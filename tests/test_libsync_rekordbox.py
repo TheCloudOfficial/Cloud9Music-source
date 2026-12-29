@@ -21,6 +21,7 @@ from pyrekordbox.masterdb.database import BLOB  # noqa: E402
 from pyrekordbox.utils import deobfuscate  # noqa: E402
 from sqlcipher3 import dbapi2 as cipher  # noqa: E402
 
+import hotcues  # noqa: E402
 from libsync import rekordbox_library as reader  # noqa: E402
 from libsync.model import selected_branches  # noqa: E402
 from libsync.rekordbox_library import (classify_music, cue_slot, dropbox_roots, playlist_catalog,  # noqa: E402
@@ -114,6 +115,14 @@ class Basics(Temp):
         self.addCleanup(copy.close)
         self.assertEqual(copy.execute('select x from t').fetchone(), (42,))
         self.assertEqual(fingerprint(source), before)
+
+    def test_every_pad_color_of_the_app_reaches_serato(self):
+        for pad, color in hotcues.PAD_COLOR.items():
+            with self.subTest(pad=pad):
+                self.assertNotEqual(reader.cue_color(color), (255, 255, 255))
+        self.assertEqual(reader.cue_color(43), (0xff, 0x37, 0x6f))
+        self.assertEqual(reader.cue_color(42), (0xd3, 0x3d, 0x34))
+        self.assertEqual([reader.cue_color(c) for c in (None, 0, 255)], [(255, 255, 255)] * 3)
 
     def test_cue_pad_gap_and_smart_rules(self):
         self.assertEqual([cue_slot(kind) for kind in (0, 1, 2, 3, 4, 5, 9, 10)], [None, 0, 1, 2, None, 3, 7, 8])

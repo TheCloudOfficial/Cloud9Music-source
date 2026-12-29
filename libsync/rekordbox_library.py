@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from functools import lru_cache
 from dateutil.relativedelta import relativedelta
+import hotcues
 from .model import (MY_TAG_COUNT_LIMIT, MY_TAG_DEPTH_LIMIT, REKORDBOX_COLORS, Cue, Track, Playlist, Library,
                     canonical_date, grid_problem, metadata_label, selected_branches, with_song_counts)
 from .safety import SyncError, available, cloud_only, snapshot, file_stamp
@@ -16,6 +17,11 @@ from .safety import SyncError, available, cloud_only, snapshot, file_stamp
 PALETTE = {1:0x3A59F6,5:0x6BB2F9,9:0x66DDFB,14:0x4EA192,18:0x51AE7B,22:0x6DDF46,
            26:0xB2DF4A,30:0xB6BE3D,32:0xC0B039,38:0xD16B32,42:0xD33D34,45:0xEA387B,
            49:0xCD50C9,56:0xA63DF6,60:0xA274F7,62:0x6773F6}
+
+
+def cue_color(index):
+    rgb = PALETTE.get(index) or int(hotcues.RGB.get(index, '#ffffff')[1:], 16)
+    return rgb >> 16, rgb >> 8 & 255, rgb & 255
 
 
 # What smart_fields and recorded_path read from djmdContent.
@@ -562,11 +568,10 @@ def read_library(path, workdir, analysis=True, progress=lambda text: None, check
             if tr is None: continue
             k=int(r.get('Kind') or 0)
             if k==4: lib.warn('cue_kind','Unrecognized rekordbox cue kind 4',tr.id);continue
-            color=PALETTE.get(r.get('ColorTableIndex'),0xFFFFFF)
             start=r.get('InMsec'); end=r.get('OutMsec')
             if start is None or start<0: continue
             tr.cues.append(Cue(int(start),int(end) if end is not None else -1,cue_slot(k),r.get('Comment') or '',
-                                ((color>>16)&255,(color>>8)&255,color&255),bool(r.get('ActiveLoop'))))
+                                cue_color(r.get('ColorTableIndex')),bool(r.get('ActiveLoop'))))
     finally: c.close()
     lib.sources = {state: 0 for state in ('local', 'dropbox', 'not_downloaded', 'missing', 'unsupported_service')}
     for track in lib.tracks.values():
