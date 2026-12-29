@@ -125,7 +125,7 @@ def sources():
     return jsonify(folders=_folders(), playlists=playlists, library=lib, options=_saved_options(),
                    serato=serato.crates(), serato_running=serato.running(),
                    bpm_ranges=beatgrid.BPM_RANGES, exports=str(CTX["exports"]),
-                   cue_palette=[{"color": c, "rgb": rgb} for c, rgb in hotcues.PALETTE])
+                   cue_palette=hotcues.CHOICES)
 
 
 @bp.post("/api/grid/choose-folder")
@@ -217,7 +217,7 @@ def batches():
 
 @bp.get("/api/grid/batch/<bid>")
 def batch(bid):
-    v = CTX["batches"].view(bid)
+    v = CTX["batches"].view(bid, since=request.args.get("since", 0, type=int))
     return jsonify(v) if v else (jsonify(error="That analysis isn't in the list any more. Analyze the tracks again."), 404)
 
 

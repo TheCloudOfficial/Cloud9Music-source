@@ -4,6 +4,8 @@ Before the fix, two saves at the same moment shared setid.tmp (or stems.tmp): th
 second failed with FileNotFoundError ("setid.tmp -> setid.json"), losing that save.
 Run: .venv/bin/python -m unittest tests.test_saves
 """
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -43,7 +45,9 @@ class Saves(unittest.TestCase):
             jobs = {str(i): {"id": str(i), "title": "x" * 2000, "status": "done"} for i in range(50)}
             module.CTX.update(file=Path(d) / f"{name}.json", jobs=jobs, lock=threading.Lock())
             try:
-                self.assertEqual(hammer(save), [])
+                with contextlib.redirect_stderr(io.StringIO()) as said:      # a failed save is only written to the log
+                    self.assertEqual(hammer(save), [])
+                self.assertEqual(said.getvalue(), "")
                 self.assertEqual(len(json.loads((Path(d) / f"{name}.json").read_text())), 50)
             finally:
                 module.CTX.clear()

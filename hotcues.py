@@ -1,16 +1,10 @@
 """Automatic hot cues from a track's beat grid, phrases and vocals (Analyze & Prep tab).
 
-The layout follows how DJs cue a track for mixing it in, and was checked against the hot cues already in a real
-rekordbox library (1,766 hand-cued tracks):
-- 95% of cues sit on a downbeat and 84% on the track's 8-bar lines;
-- pad A is the first downbeat about three times in four;
-- most cues are in the intro: the drop, and 8 and 16 bars before it, are the commonest after the first beat.
-
-So, in order of importance: the first downbeat, the first drop, 8 bars before it, 16 bars before it (32 for a
-long intro), the breakdown after the drop, the second drop, 8 bars after the drop, the outro (for mixing out),
-and where the vocal comes in. Every cue is on a bar line and at least 4 bars from the next. Without a drop (no
-Chorus phrase, or no phrases at all) the intro gets a ladder every 8 bars, like the hand-cued tracks without
-phrase analysis. Pads are filled left to right through the track (A first), and H is left free for your own.
+Every pad has one job, the same on every song, and stays empty when the song has no such moment:
+A start (the first downbeat), B mix in (16 bars before the drop, 8 with a short intro), C drop, D breakdown,
+E second drop, F mix out. G and H are left free. A song without a drop gets bars 1, 9, 17 and 25 on A to D instead.
+Every cue is on a bar line and at least 4 bars from the next. Each pad has rekordbox's own color for it. Why this
+layout, and how it compares with hand-placed cues: research/hotcues/hot-cue-research.md, section 6.
 
 Each cue: {"pad": "A"-"H", "start": seconds, "name": short label, "color": rekordbox hot cue colour index,
 "rgb": "#rrggbb", "auto": True}. A hot cue loop also has "end" (seconds): any length, not only whole beats.
@@ -18,10 +12,9 @@ Each cue: {"pad": "A"-"H", "start": seconds, "name": short label, "color": rekor
 from __future__ import annotations
 
 PADS = "ABCDEFGH"
-MAX_AUTO = 7                       # A-G; H stays free
 MIN_GAP_BARS = 4
 
-PALETTE = [  # rekordbox's hot cue palette (index, rgb); auto cues use 22 green, 1 / 9 blue, 42 red, 56 purple, 36 orange, 33 yellow
+PALETTE = [  # rekordbox's hot cue palette (index, rgb): what a cue may have, older ones included
     (1, "#305aff"), (2, "#5073ff"), (3, "#508cff"), (4, "#50a0ff"), (5, "#50b4ff"), (6, "#50b0f2"),
     (7, "#50aee8"), (8, "#45acdb"), (9, "#00e0ff"), (10, "#19daf0"), (11, "#32d2e6"), (12, "#21b4b9"),
     (13, "#20aaa0"), (14, "#1fa392"), (15, "#19a08c"), (16, "#14a584"), (17, "#14aa7d"), (18, "#10b176"),
@@ -35,6 +28,11 @@ PALETTE = [  # rekordbox's hot cue palette (index, rgb); auto cues use 22 green,
     (61, "#8272ff"), (62, "#6473ff"),
 ]
 RGB = dict(PALETTE)
+# the color rekordbox gives a cue on each pad (its "Colorful" setting, the default), and what the editor offers
+PAD_COLOR = {"A": 43, "B": 8, "C": 23, "D": 60, "E": 19, "F": 38, "G": 1, "H": 32}
+CHOICES = [{"color": c, "rgb": RGB[c], "name": name, "pad": pad} for c, name, pad in (
+    (43, "Pink", "A"), (8, "Light blue", "B"), (23, "Olive green", "C"), (60, "Purple", "D"), (19, "Green", "E"),
+    (38, "Orange", "F"), (1, "Blue", "G"), (32, "Gold", "H"), (22, "Bright green", None))]
 
 
 def _grid(r: dict) -> tuple[float, float] | None:
@@ -46,60 +44,75 @@ def _grid(r: dict) -> tuple[float, float] | None:
     return float(r["downbeat"]), 4 * 60.0 / bpm
 
 
-def auto(r: dict) -> list[dict]:
-    """Hot cues for one analyzed track (the analysis as the Analyze tab keeps it)."""
+def _bars(r: dict):
+    """(first downbeat, seconds per bar, number of bars, [(bar, phrase kind)]), or None when it can't have cues."""
     g = _grid(r)
     if not g:
-        return []
+        return None
     d0, bar = g
     duration = float(r.get("duration") or 0)
-    last_bar = int((duration - d0) / bar) if duration > d0 else 0
-    if last_bar < 8:
-        return []
-    to_bar = lambda t: max(0, min(last_bar - 1, round((float(t) - d0) / bar)))  # noqa: E731
+    last = int((duration - d0) / bar) if duration > d0 else 0
+    if last < 8:
+        return None
     phrases = sorted(r.get("phrases") or [], key=lambda p: p["start"])
-    ph = [(to_bar(p["start"]), p["kind"]) for p in phrases]
+    return d0, bar, last, [(_to_bar(p["start"], d0, bar, last), p["kind"]) for p in phrases]
 
-    cand: list[tuple[int, int, str, int]] = [(0, 0, "Start", 22)]       # (priority, bar, name, colour)
-    drop = next((b for b, k in ph if k == "Chorus" and b >= 4), None)
+
+def _to_bar(t: float, d0: float, bar: float, last: int) -> int:
+    return max(0, min(last - 1, round((float(t) - d0) / bar)))
+
+
+def auto(r: dict) -> list[dict]:
+    """Hot cues for one analyzed track (the analysis as the Analyze tab keeps it)."""
+    f = _bars(r)
+    if not f:
+        return []
+    d0, bar, last, ph = f
+    first = lambda kind, start: next((b for b, k in ph if k == kind and b >= start), None)  # noqa: E731
+    drop = first("Chorus", MIN_GAP_BARS)
+    cand: list[tuple[str, int | None, str]] = [("A", 0, "Start")]       # (pad, bar, name), most important first
     if drop is not None:
-        cand.append((1, drop, "Drop", 42))
-        # counting into the drop every 8 bars, nearest first (how hand-cued intros look)
-        for n, back in enumerate(range(8, min(drop, 40) + 1, 8)):
-            if drop - back >= 4:
-                cand.append((2 + n, drop - back, f"-{back}", 9 if back == 8 else 1))
-        cand.append((3, drop + 8, "+8", 9))
-        brk = next((b for b, k in ph if b >= drop + 8 and k == "Down"), None)
-        if brk is not None:
-            cand.append((7, brk, "Break", 56))
-            drop2 = next((b for b, k in ph if b > brk and k == "Chorus"), None)
-            if drop2 is not None:
-                cand.append((7, drop2, "Drop 2", 42))
+        brk = first("Down", drop + 8)
+        cand += [("C", drop, "Drop"),
+                 ("B", next((drop - n for n in (16, 8) if drop - n >= MIN_GAP_BARS), None), "Mix in"),
+                 ("D", brk, "Break"), ("E", first("Chorus", brk) if brk is not None else None, "Drop 2")]
     else:
-        for n, b in enumerate((8, 16, 24, 32)):
-            if b <= last_bar - 16:
-                cand.append((2 + n, b, f"Bar {b + 1}", 1))
-        hook = next((b for b, k in ph if k == "Chorus"), None)
-        if hook is not None:
-            cand.append((1, hook, "Hook", 42))
-    outro = next((b for b, k in reversed(ph) if k == "Outro"), None)
-    if outro is not None and outro > (drop or 0) + 8:
-        cand.append((8, outro, "Outro", 36))
-    vocals = sorted(r.get("vocals") or [], key=lambda v: v["start"])
-    if vocals:
-        vb = to_bar(vocals[0]["start"])
-        if vb > 0 and (drop is None or vb < drop):
-            cand.append((6, vb, "Vocal", 33))
+        cand += [(pad, b, f"Bar {b + 1}") for pad, b in (("B", 8), ("C", 16), ("D", 24)) if b <= last - 16]
+    # mixing out: where the last chorus ends, or the outro when that's already the breakdown
+    peak = max((i for i, (_, k) in enumerate(ph) if k == "Chorus"), default=None)
+    outs = [ph[peak + 1][0]] if peak is not None and peak + 1 < len(ph) else []
+    outs += [b for b, k in reversed(ph) if k == "Outro"][:1]
+    latest = max(b for _, b, _ in cand if b is not None)
+    cand.append(("F", next((b for b in outs if b >= latest + MIN_GAP_BARS), None), "Mix out"))
 
-    picked: list[tuple[int, str, int]] = []
-    for pri, b, name, col in sorted(cand, key=lambda c: (c[0], c[1])):
-        if len(picked) >= MAX_AUTO or not (0 <= b < last_bar):
-            continue
-        if all(abs(b - pb) >= MIN_GAP_BARS for pb, _, _ in picked):
-            picked.append((b, name, col))
-    picked.sort()
-    return [{"pad": PADS[i], "start": round(d0 + b * bar, 3), "name": name, "color": col,
-             "rgb": RGB.get(col, "#28e214"), "auto": True} for i, (b, name, col) in enumerate(picked)]
+    picked: dict[str, tuple[int, str]] = {}
+    for pad, b, name in cand:
+        if b is not None and b < last and all(abs(b - x) >= MIN_GAP_BARS for x, _ in picked.values()):
+            picked[pad] = (b, name)
+    return [{"pad": pad, "start": round(d0 + b * bar, 3), "name": name, "color": PAD_COLOR[pad],
+             "rgb": RGB[PAD_COLOR[pad]], "auto": True} for pad, (b, name) in sorted(picked.items())]
+
+
+def was_auto(r: dict) -> set[tuple]:
+    """(start, name, color) of the automatic cues up to 1.1.2. Changing one cue saved all of them, so a saved set can
+    still hold some that nobody chose. shortcut: a cue you give the very same place, name and old color counts as one of
+    these while "Hot cues" is off; drop this once no saved set is older than 1.1.3."""
+    f = _bars(r)
+    if not f:
+        return set()
+    d0, bar, last, ph = f
+    drop = next((b for b, k in ph if k == "Chorus" and b >= 4), None)
+    old = [(0, "Start", 22)] + [(b, f"Bar {b + 1}", 1) for b in (8, 16, 24, 32)]
+    if drop is not None:
+        old += [(drop, "Drop", 42), (drop - 8, "-8", 9), (drop + 8, "+8", 9)]
+        old += [(drop - n, f"-{n}", 1) for n in (16, 24, 32, 40)]
+        brk = next((b for b, k in ph if b >= drop + 8 and k == "Down"), None)
+        old += [(brk, "Break", 56)] if brk is not None else []
+        old += [(b, "Drop 2", 42) for b, k in ph if brk is not None and b > brk and k == "Chorus"][:1]
+    old += [(b, "Outro", 36) for b, k in reversed(ph) if k == "Outro"][:1]
+    old += [(_to_bar(v["start"], d0, bar, last), "Vocal", 33)
+            for v in sorted(r.get("vocals") or [], key=lambda v: v["start"])[:1]]
+    return {(round(d0 + b * bar, 2), name, color) for b, name, color in old}
 
 
 def clean(cues: list[dict], duration: float) -> list[dict]:

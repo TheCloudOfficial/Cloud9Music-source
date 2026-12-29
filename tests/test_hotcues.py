@@ -27,31 +27,34 @@ def track(phrases=(), vocals=(), bars=160):
 
 
 class Auto(unittest.TestCase):
-    def check_layout(self, cues):
-        bars = [(c["start"] - D0) / BAR for c in cues]
-        self.assertLessEqual(len(cues), hotcues.MAX_AUTO)
-        self.assertEqual([c["pad"] for c in cues], list(hotcues.PADS[:len(cues)]))     # A, B, C… in track order
-        self.assertEqual(bars, sorted(bars))
-        for b in bars:
+    def bars(self, cues):
+        """{pad: bar}, after checking what holds for every song."""
+        out = {c["pad"]: (c["start"] - D0) / BAR for c in cues}
+        for b in out.values():
             self.assertAlmostEqual(b, round(b), places=2)                               # on a bar line
-        for a, b in zip(bars, bars[1:]):
+        spots = sorted(out.values())
+        for a, b in zip(spots, spots[1:]):
             self.assertGreaterEqual(b - a, hotcues.MIN_GAP_BARS - 0.01)
-        return [round(b) for b in bars]
+        self.assertFalse({"G", "H"} & set(out))                                         # yours
+        self.assertEqual([c["color"] for c in cues], [hotcues.PAD_COLOR[c["pad"]] for c in cues])
+        return {pad: round(b) for pad, b in out.items()}
 
-    def test_club_track_counts_into_the_drop(self):
-        cues = hotcues.auto(track([(0, "Intro"), (32, "Chorus"), (64, "Down"), (80, "Chorus"), (144, "Outro")],
-                                  vocals=[16]))
-        bars = self.check_layout(cues)
-        names = {c["name"]: round((c["start"] - D0) / BAR) for c in cues}
-        self.assertEqual(cues[0]["name"], "Start")
-        self.assertEqual(bars[0], 0)
-        self.assertEqual(names["Drop"], 32)
-        self.assertEqual(names["-8"], 24)
-        self.assertEqual(names["-16"], 16)
+    def test_every_pad_has_its_own_job(self):
+        cues = hotcues.auto(track([(0, "Intro"), (32, "Chorus"), (64, "Down"), (80, "Chorus"), (144, "Outro")]))
+        self.assertEqual(self.bars(cues), {"A": 0, "B": 16, "C": 32, "D": 64, "E": 80, "F": 144})
+        self.assertEqual([c["name"] for c in cues], ["Start", "Mix in", "Drop", "Break", "Drop 2", "Mix out"])
 
-    def test_no_phrases_gets_an_8_bar_ladder(self):
+    def test_a_missing_moment_leaves_its_pad_empty(self):
+        one_drop = [(0, "Intro"), (32, "Chorus"), (64, "Outro")]
+        self.assertEqual(self.bars(hotcues.auto(track(one_drop, bars=80))), {"A": 0, "B": 16, "C": 32, "F": 64})
+        # the last chorus ends in the breakdown: mixing out waits for the outro
+        self.assertEqual(self.bars(hotcues.auto(track([(0, "Intro"), (16, "Chorus"), (48, "Down"), (64, "Outro")], bars=80))),
+                         {"A": 0, "B": 8, "C": 16, "D": 48, "F": 64})
+        self.assertEqual(self.bars(hotcues.auto(track([(0, "Intro"), (8, "Chorus")]))), {"A": 0, "C": 8})
+
+    def test_no_drop_gets_the_first_bars(self):
         cues = hotcues.auto(track())
-        self.assertEqual(self.check_layout(cues), [0, 8, 16, 24, 32])
+        self.assertEqual(self.bars(cues), {"A": 0, "B": 8, "C": 16, "D": 24})
         self.assertEqual(cues[1]["name"], "Bar 9")
 
     def test_too_short_or_no_grid_gets_none(self):
@@ -109,6 +112,12 @@ class HotCuesOff(unittest.TestCase):
         r = dict(self.r, cues_edited=True, cues=saved)
         self.assertEqual(gridjobs.cues_of(r, False), saved[1:4])
         self.assertEqual(gridjobs.cues_of(r, True), saved)
+
+    def test_automatic_cues_saved_before_the_fixed_pads_are_left_out(self):
+        old = lambda pad, bar, name, color: {"pad": pad, "start": round(at(bar), 3), "name": name, "color": color}  # noqa: E731
+        saved = [old("A", 0, "Start", 22), old("B", 8, "-24", 1), old("C", 24, "-8", 9), old("D", 33, "Drop", 42),
+                 old("E", 64, "Break", 56), old("F", 144, "Outro", 36)]                 # the drop was moved by a bar
+        self.assertEqual(gridjobs.cues_of(dict(self.r, cues_edited=True, cues=saved), False), [saved[3]])
 
     def test_list_and_xml_follow_the_box(self):
         item = {"i": 0, "path": "/x/a.mp3", "title": "a", "status": "done", "result": self.r, "hot_cues": False}

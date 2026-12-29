@@ -369,9 +369,6 @@ def _vocal_sections(prob: np.ndarray, edges: np.ndarray, duration: float) -> dic
 
 def reanalyze(path: str, sections: list[dict], duration: float) -> dict:
     """Phrases and vocals again for a file whose grid was corrected by hand. Runs in a worker process."""
-    import essentia
-    import essentia.standard as es
-    essentia.log.infoActive = False
-    essentia.log.warningActive = False
-    audio = es.MonoLoader(filename=path, sampleRate=SR)()
+    import audiofile
+    audio = audiofile.load(path, SR)
     return analyze(audio, sections, duration or len(audio) / SR, want_phrases=True, want_vocals=True)

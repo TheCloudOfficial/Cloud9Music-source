@@ -59,7 +59,9 @@ class Unfinished(unittest.TestCase):
         def ydl(opts):
             hooks = {k: [*opts.get(k, []), look] for k in ("progress_hooks", "postprocessor_hooks")}
             return real(opts | hooks)
-        with mock.patch.object(d, "new_ydl", ydl), mock.patch.object(d, "ensure_analyzed"), mock.patch.object(d.lyrics, "queue"):
+        # the song comes from this Mac, an address the app itself refuses (test_inbound.py)
+        with mock.patch.object(app, "EXTRACTORS", ["default"]), mock.patch.object(d, "new_ydl", ydl), \
+                mock.patch.object(d, "ensure_analyzed"), mock.patch.object(d.lyrics, "queue"):
             d.download_track(t["id"], fmt)
         return t, seen
 

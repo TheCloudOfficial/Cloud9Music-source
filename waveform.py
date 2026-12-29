@@ -18,12 +18,9 @@ _lock = threading.Lock()
 
 def _compute(path: str) -> tuple[dict, np.ndarray]:
     """The waveform the player draws, and the attack signal snap() looks for kicks in."""
+    import audiofile
     import beatgrid
-    import essentia
-    import essentia.standard as es
-    essentia.log.infoActive = False
-    essentia.log.warningActive = False
-    audio = es.MonoLoader(filename=path, sampleRate=SR)()
+    audio = audiofile.load(path, SR)
     n = len(audio) // HOP
     if n < 2:
         raise ValueError("The file is too short")

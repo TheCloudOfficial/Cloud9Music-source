@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from flask import Flask, g, jsonify, request, send_from_directory
 import yt_dlp
@@ -101,8 +102,10 @@ def only_this_app():
 
 
 @app.errorhandler(500)
-def crashed(_e):
+def crashed(e):
     """Flask has already written the traceback to app.log."""
+    if downloader.disk_full(str(getattr(e, "original_exception", ""))):
+        return jsonify(error="The disk is full. Free up some space, then try again."), 507
     return jsonify(error=faults.SORRY), 500
 
 
@@ -166,6 +169,12 @@ for _g in pacing.GATES:
     _g.on_learn = _save_pacing
 
 
+def on_site(host: str | None, *sites: str) -> bool:
+    """Is this host one of the sites or under it? "api.x.com" is x.com, "netflix.com" isn't."""
+    h = "." + (host or "").lower().lstrip(".")
+    return h.endswith(tuple("." + s for s in sites))
+
+
 def load_browser_signin(browser: str | None) -> None:
     """Read YouTube/SoundCloud sign-in cookies from your browser (kept in memory only)."""
     auth.update(browser=browser, jar=None, youtube=False, soundcloud=False, error=None, loading=bool(browser))
@@ -175,7 +184,7 @@ def load_browser_signin(browser: str | None) -> None:
         raw = extract_cookies_from_browser(browser, logger=QuietLogger())
         jar = YoutubeDLCookieJar()
         for c in raw:
-            if c.domain.lstrip(".").endswith(COOKIE_DOMAINS):
+            if on_site(c.domain, *COOKIE_DOMAINS):
                 jar.set_cookie(c)
         names = {(c.domain.lstrip("."), c.name) for c in jar}
         auth["youtube"] = any(d.endswith("youtube.com") and n in ("SAPISID", "__Secure-3PAPISID", "LOGIN_INFO")
@@ -194,8 +203,25 @@ def load_browser_signin(browser: str | None) -> None:
         auth["loading"] = False
 
 
+# Only the sites yt-dlp knows. Its readers for "any website" and for Mediasite servers take every address, so a link or a
+# hostile page's list could point them at something on the home network. "end" says "Unsupported URL" for the rest.
+EXTRACTORS = ["default", "-generic", "-mediasite.*", "end"]
+# Share links that only the "any website" reader followed: where each has to end up.
+SHORT_LINKS = ((re.compile(r"https?://on\.soundcloud\.com/\w", re.I), "soundcloud.com"),
+               (re.compile(r"https?://(fb\.watch/\w|(\w+\.)?facebook\.com/share/)", re.I), "facebook.com"))
+
+
 class PacedYDL(yt_dlp.YoutubeDL):
     """yt-dlp, with every request to SoundCloud's / YouTube's servers paced (see pacing.py)."""
+
+    def extract_info(self, url, *args, **kwargs):
+        for link, site in SHORT_LINKS:
+            if link.match(url):
+                with self.urlopen(url) as page:
+                    if on_site(urlsplit(page.url).hostname, site):
+                        url = page.url
+                break
+        return super().extract_info(url, *args, **kwargs)
 
     def urlopen(self, req):
         url = req if isinstance(req, str) else getattr(req, "url", None) or req.get_full_url()
@@ -220,7 +246,7 @@ class PacedYDL(yt_dlp.YoutubeDL):
 
 
 def new_ydl(opts: dict) -> yt_dlp.YoutubeDL:
-    ydl = PacedYDL(opts)
+    ydl = PacedYDL(opts | {"allowed_extractors": EXTRACTORS})
     if auth["jar"] is not None:
         ydl.cookiejar = auth["jar"]  # shared, in-memory; never written to disk
     return ydl

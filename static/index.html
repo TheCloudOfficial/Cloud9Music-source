@@ -588,7 +588,7 @@
   .gp-cue-ed[hidden] { display: none; }
   .gp-cue-ed b { font-size: var(--fs-m); }
   #gp-ce-name { width: 180px; padding: 4px 8px; font-size: var(--fs-m); }
-  .gp-swatches { display: flex; flex-wrap: wrap; gap: 4px; max-width: 584px; }   /* 21 across */
+  .gp-swatches { display: flex; flex-wrap: wrap; gap: 4px; }
   .gp-cue-ed .gp-sw { width: 24px; height: 24px; padding: 0; border-radius: 8px; border: 1px solid rgba(0,0,0,.25); }
   .gp-cue-ed .gp-sw:hover { transform: scale(1.12); border-color: var(--text); }
   .gp-cue-ed .gp-sw.on { outline: 2px solid var(--text); outline-offset: 1px; }
@@ -1169,7 +1169,7 @@
           <label class="check" id="an-phrase-l"><input type="checkbox" id="an-phrase" checked> Phrase (Intro, Up, Chorus, Down, Outro)</label>
           <label class="check"><input type="checkbox" id="an-vocal" checked> Vocal (where the vocals are)</label>
           <label class="check"><input type="checkbox" id="an-energy" checked> Energy (1–10)</label>
-          <label class="check" id="an-cues-l" title="Placed from the beat grid, phrases and vocals: the first beat, counting into the drop every 8 bars, the drop, the breakdown, the second drop and the outro. H stays free. Pads that already hold one of your cues in rekordbox keep yours."><input type="checkbox" id="an-cues" checked> Hot cues A–H (automatic, editable)</label>
+          <label class="check" id="an-cues-l" title="Each pad has the same job on every song: A start, B mix in, C drop, D breakdown, E second drop, F mix out. A pad stays empty when the song has no such moment, and G and H are yours. Pads that already hold one of your cues in rekordbox keep yours."><input type="checkbox" id="an-cues" checked> Hot cues A–H (automatic, editable)</label>
         </div>
         <div>
           <h3>When it's done</h3>

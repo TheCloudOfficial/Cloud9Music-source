@@ -4,11 +4,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# 1. Bootstrap uv (fast Python/package manager) using the system Python.
+# 1. Bootstrap uv (fast Python/package manager) using the system Python. Checked against its SHA-256 like the rest; to
+#    update: change the version and the checksum of its macosx_11_0_arm64 file from https://pypi.org/project/uv/#files
+UV_PIN="uv==0.13.7 --hash=sha256:f91a229093163eefca89ea1b220a221d64c3beade05d03519a6584d1797a5a5f"
 if [ ! -x .tools/bin/uv ]; then
   echo "→ Installing uv..."
   /usr/bin/python3 -m venv .tools
-  .tools/bin/pip install -q --upgrade pip uv
+  .tools/bin/pip install -q --disable-pip-version-check --only-binary :all: --require-hashes -r <(echo "$UV_PIN")
 fi
 UV=.tools/bin/uv
 

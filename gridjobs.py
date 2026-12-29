@@ -28,6 +28,7 @@ import hotcues
 from analysis import AUDIO_EXTS, _exit_with_parent, read_tags, write_tags
 
 FINAL = ("done", "error", "missing", "cancelled")
+NOT_HERE = "The file isn't on this Mac or a connected drive."
 
 
 class GridStore:
@@ -142,7 +143,7 @@ class Batches:
                 return
             path = it["path"]
             if not path or not os.path.isfile(path):
-                it.update(status="missing", error="The file isn't on this Mac or a connected drive.")
+                it.update(status="missing", error=NOT_HERE)
                 return
             st = os.stat(path)
             if not it.get("title"):
@@ -156,12 +157,15 @@ class Batches:
             try:
                 res = self._analyze(path, b["options"])
             except Exception as e:  # noqa: BLE001
-                it.update(status="error", error=f"Couldn't analyze: {faults.report(e)}")
+                if not os.path.isfile(path):           # its drive was unplugged meanwhile
+                    it.update(status="missing", error=NOT_HERE)
+                    return
+                it.update(status="error", error=f"Couldn't analyze: {faults.in_tab(e)}")
                 return
             self.store.put(path, b["opts_key"], st.st_size, st.st_mtime, res)
             it.update(status="done", result=self._with_edit(it, res, st))
         except Exception as e:  # noqa: BLE001 - else the pool drops the error and the batch never finishes
-            it.update(status="error", error=f"Couldn't analyze: {faults.report(e)}")
+            it.update(status="error", error=f"Couldn't analyze: {faults.in_tab(e)}")
         finally:
             if all(x["status"] in FINAL for x in b["items"]) and b["status"] == "running":
                 self._finish(b)
@@ -479,7 +483,20 @@ class Batches:
                                           "key", "camelot", "energy", "duration", "grid_notes", "phrases",
                                           "vocals", "vocal_share", "has_vocals")}}
 
-    def view(self, bid: str, full: bool = True) -> dict | None:
+    def _changed(self, b: dict, since: int) -> tuple[list[dict], int]:
+        """The tracks that changed after revision `since` (0: all of them), and the newest revision."""
+        with self.lock:
+            seen = b.setdefault("seen", [(0, None)] * len(b["items"]))      # each track as last sent, and since when
+            rev = b.get("rev", 0) + 1
+            for n, it in enumerate(b["items"]):
+                now = dict(it)
+                if now != seen[n][1]:
+                    seen[n] = (rev, now)
+                    b["rev"] = rev
+            changed, rev = [it for r, it in seen if r > since], b.get("rev", 0)
+        return [self._item_view(it) for it in changed], rev
+
+    def view(self, bid: str, full: bool = True, since: int = 0) -> dict | None:
         b = self.batches.get(bid)
         if not b:
             return None
@@ -494,7 +511,7 @@ class Batches:
         out["total"] = len(b["items"])
         out["variable"] = sum(1 for it in b["items"] if (it.get("result") or {}).get("variable"))
         if full:
-            out["items"] = [self._item_view(it) for it in b["items"]]
+            out["items"], out["rev"] = self._changed(b, since)
         return out
 
     def list(self) -> list[dict]:
@@ -514,8 +531,9 @@ def cues_of(r: dict, auto: bool = True) -> list[dict]:
     if auto:
         return list(r["cues"])
     mark = lambda c: (c["pad"], round(c["start"], 2), c.get("name") or "", c.get("color"), c.get("end"))  # noqa: E731
-    untouched = {mark(c) for c in hotcues.auto(r)}
-    return [c for c in r["cues"] if mark(c) not in untouched]
+    untouched, before = {mark(c) for c in hotcues.auto(r)}, hotcues.was_auto(r)
+    return [c for c in r["cues"] if mark(c) not in untouched
+            and (c.get("end") is not None or (round(c["start"], 2), c.get("name") or "", c.get("color")) not in before)]
 
 
 # -------------------------------------------------------------- rekordbox XML

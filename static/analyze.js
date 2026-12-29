@@ -2,7 +2,7 @@
 // key, phrases, vocals, energy) with automatic hot cues A-H, then send it all to rekordbox, export it as XML, or write
 // BPM and key into the files.
 (() => {
-  const A = { src: null, open: new Set(), full: {}, note: {}, pollT: null, loaded: false, pickedFolder: null };
+  const A = { src: null, open: new Set(), full: {}, cards: {}, edited: new Set(), note: {}, pollT: null, loaded: false, pickedFolder: null };
   const BLURB = {
     normal: "One steady BPM and a constant beat grid, with the BPM to two decimals. For any music: live drummers, " +
             "older records, anything not made on a grid.",
@@ -170,7 +170,7 @@
       $("#an-batches").scrollIntoView({ block: "start" });
     } catch (e) { $("#an-msg").textContent = e.message; }
   }
-  window.C9Analyze = { pickFolder, openSongs, get source() { return A.src; }, load: () => loadSources(false) };
+  window.C9Analyze = { pickFolder, openSongs, get source() { return A.src; }, load: () => loadSources(false), drawSong };
   $("#an-build").onclick = async () => {
     const say = (t) => { $("#an-build-msg").textContent = t; };
     say("");
@@ -265,16 +265,7 @@
     if (o.key) chips.push("Key"); if (o.bpm_grid && o.phrase) chips.push("Phrase"); if (o.vocal) chips.push("Vocal");
     if (o.energy) chips.push("Energy"); if (o.bpm_grid && o.hot_cues !== false) chips.push("Hot cues");
     if (o.write_tags) chips.push("Tags when done");
-    const full = A.full[b.id], open = A.open.has(b.id);
-    let rows = "";
-    if (open && full) {
-      const shown = full.items.filter((t) => t.status !== "missing");
-      const miss = full.items.filter((t) => t.status === "missing");
-      rows = (shown.length ? `<table class="tl an-t"><thead><tr><th>#</th><th>Track</th><th>BPM</th><th>Beat grid · phrases · vocals · cues</th><th>Key</th><th>Energy</th><th></th></tr></thead>
-        <tbody>${shown.map(rowHTML).join("")}</tbody></table>` : "")
-        + (miss.length ? `<details class="an-missing"><summary>${miss.length} track${miss.length === 1 ? "" : "s"} not found on this Mac or a connected drive</summary>
-            <ul>${miss.slice(0, 500).map((t) => `<li>${esc(t.artist ? `${t.artist} – ${t.title}` : t.title)}</li>`).join("")}${miss.length > 500 ? `<li>… and ${miss.length - 500} more</li>` : ""}</ul></details>` : "");
-    }
+    const open = A.open.has(b.id);
     const ex = b.export, tags = b.tags, sent = b.sent;
     const skipped = sent ? sent.skipped || [] : [];
     const sentHTML = sent ? `<div class="an-done">Sent ${sent.sent} track${sent.sent === 1 ? "" : "s"} to rekordbox${sent.phrases ? ` (${sent.phrases} with phrases)` : ""}${
@@ -296,8 +287,7 @@
         <button class="link" data-act="undo-serato">Undo</button></div>
       ${sSkip.length ? `<details class="an-missing"><summary>${sSkip.length} track${sSkip.length === 1 ? "" : "s"} not sent to Serato</summary>
         <ul>${sSkip.slice(0, 300).map((s) => `<li>${esc(s.title)}: ${esc(s.why)}</li>`).join("")}</ul></details>` : ""}` : "";
-    return `<div class="card an-batch" data-batch="${b.id}">
-      <div class="an-head"><h3>${esc(b.name)}</h3>${b.source.label !== b.name ? `<span class="src">${esc(b.source.label)}</span>` : ""}
+    return `<div class="an-head"><h3>${esc(b.name)}</h3>${b.source.label !== b.name ? `<span class="src">${esc(b.source.label)}</span>` : ""}
         <span class="spacer"></span>
         ${running ? `<button class="small" data-act="cancel">Cancel</button>` : `<button class="link" data-act="remove">Remove from list</button>`}
       </div>
@@ -331,24 +321,130 @@
             voice runs through most of the phrase). Exported to a USB, your CDJs show them as named memory cues on the
             waveform and in the cue list, not as rekordbox's phrase color strip. Without phrases, each stretch of vocals
             gets a “Vocal” memory cue.${b.options.hot_cues !== false ? " Hot cues arrive on pads A–H with their names and colors." : ""}</p></details>` : ""}
-      ${tags ? `<div class="an-done ${tags.failed.length ? "bad" : ""}">Wrote BPM and key into ${tags.written} file${tags.written === 1 ? "" : "s"}.${tags.failed.length ? ` ${tags.failed.length} couldn't be written: ${esc(tags.failed.slice(0, 3).join("; "))}` : ""}</div>` : ""}
-      ${rows}
-    </div>`;
+      ${tags ? `<div class="an-done ${tags.failed.length ? "bad" : ""}">Wrote BPM and key into ${tags.written} file${tags.written === 1 ? "" : "s"}.${tags.failed.length ? ` ${tags.failed.length} couldn't be written: ${esc(tags.failed.slice(0, 3).join("; "))}` : ""}</div>` : ""}`;
+  }
+  // A batch's card stays on the page while it runs, and only the rows that changed are drawn again. A long list is
+  // split into parts, and only the parts near the screen have their rows on the page (the others are an empty space of
+  // the same height): thousands of rows at once freeze the window at every update.
+  const PART = 100, LONG = 300, here = (t) => t.status !== "missing";
+  const near = new IntersectionObserver((seen) => {
+    for (const e of seen) {
+      const p = e.target.songsPart, high = e.boundingClientRect.height;
+      if (!high) continue;                          // another tab is open: leave everything as it is
+      if (e.isIntersecting && !p.drawn) {
+        drawPart(p);
+        if (e.boundingClientRect.bottom < 0) window.scrollBy(0, p.el.offsetHeight - high);    // what you're reading stays put
+      } else if (!e.isIntersecting && p.drawn && !p.el.contains(document.activeElement)) emptyPart(p, high);
+    }
+  }, { rootMargin: "1500px 0px" });
+  function drawPart(p) { p.drawn = true; p.el.innerHTML = p.songs.map((i) => rowHTML(p.full.items[i])).join(""); }
+  function drawSong(bid, i) {                       // the player looks for this song's row
+    const p = A.cards[bid]?.partOf.get(i);
+    if (p && !p.drawn) drawPart(p);
+  }
+  function emptyPart(p, high) {
+    p.drawn = false;
+    p.el.innerHTML = `<tr style="visibility:hidden"><td colspan="7" style="height:${high}px;padding:0;border:0"></td></tr>`;
+  }
+  function setColumns(c) {                          // the columns keep their widths while parts come and go
+    const table = c.songs.querySelector("table");
+    if (!table || c.parts.every((p) => p.drawn)) return;
+    const ths = [...table.querySelectorAll("th")];
+    table.style.tableLayout = ""; ths.forEach((th) => { th.style.width = ""; });
+    ths[0].style.minWidth = `calc(${String(c.full.items.length).length}ch + 20px)`;      // room for the last number
+    const all = table.offsetWidth, wide = ths.map((th) => th.getBoundingClientRect().width);
+    if (!all) return;
+    ths.forEach((th, n) => { th.style.width = `${(wide[n] / all) * 100}%`; });
+    table.style.tableLayout = "fixed";
+  }
+  window.addEventListener("resize", () => Object.values(A.cards).forEach(setColumns));
+  function newCard(id) {
+    const el = document.createElement("div");
+    el.className = "card an-batch"; el.dataset.batch = id;
+    el.innerHTML = "<div></div><div></div><div></div>";
+    const [top, songs, miss] = el.children;
+    return { el, top, songs, miss, parts: [], partOf: new Map(), full: null };
+  }
+  function clearSongs(c) {
+    c.parts.forEach((p) => near.unobserve(p.el));
+    c.songs.innerHTML = c.miss.innerHTML = ""; c.parts = []; c.partOf.clear(); c.full = null;
+  }
+  function drawSongs(c, full, changed) {            // changed: the tracks to draw again (null: all of them)
+    if (changed) {
+      let gone = false, redrawn = false;
+      for (const { i } of changed) {
+        const t = full.items[i], p = c.partOf.get(i);
+        if (!here(t)) gone = true;
+        if (!p) continue;
+        const row = p.drawn ? p.el.rows[p.songs.indexOf(i)] : null;
+        if (here(t)) {
+          if (!row) continue;
+          const box = document.createElement("tbody");
+          box.innerHTML = rowHTML(t);
+          row.replaceWith(box.firstElementChild); redrawn = true;
+        } else {
+          p.songs.splice(p.songs.indexOf(i), 1); c.partOf.delete(i);
+          if (row) row.remove(); else emptyPart(p, p.songs.length * c.rowHigh);
+        }
+      }
+      if (redrawn) setColumns(c);
+      if (!gone) return;
+      if (!c.partOf.size) c.songs.innerHTML = "";
+    } else {
+      clearSongs(c);
+      c.full = full;
+      const shown = full.items.filter(here);
+      if (shown.length) {
+        c.songs.innerHTML = `<table class="tl an-t"><thead><tr><th>#</th><th>Track</th><th>BPM</th><th>Beat grid · phrases · vocals · cues</th><th>Key</th><th>Energy</th><th></th></tr></thead></table>`;
+        const table = c.songs.firstElementChild, size = shown.length > LONG ? PART : shown.length;
+        for (let n = 0; n < shown.length; n += size) {
+          const p = { el: table.createTBody(), songs: shown.slice(n, n + size).map((t) => t.i), full, drawn: false };
+          p.el.songsPart = p; c.parts.push(p); p.songs.forEach((i) => c.partOf.set(i, p));
+          if (!n) { drawPart(p); c.rowHigh = p.el.offsetHeight / p.songs.length || 40; }
+          else { emptyPart(p, p.songs.length * c.rowHigh); }
+        }
+        setColumns(c);
+        if (c.parts.length > 1) c.parts.forEach((p) => near.observe(p.el));
+      }
+    }
+    const miss = full.items.filter((t) => !here(t));
+    c.miss.innerHTML = miss.length ? `<details class="an-missing"><summary>${miss.length} track${miss.length === 1 ? "" : "s"} not found on this Mac or a connected drive</summary>
+            <ul>${miss.slice(0, 500).map((t) => `<li>${esc(t.artist ? `${t.artist} – ${t.title}` : t.title)}</li>`).join("")}${miss.length > 500 ? `<li>… and ${miss.length - 500} more</li>` : ""}</ul></details>` : "";
   }
   async function loadBatches() {
     clearTimeout(A.pollT);
     let d;
     try { d = await api("/api/grid/batches"); } catch (_) { return; }
+    const changed = {};
     for (const b of d.batches) {
-      if (A.open.size === 0 && d.batches[0] === b) A.open.add(b.id);      // newest batch opens by itself
+      if (!A.open.size && d.batches[0] === b && !A.cards[b.id]) A.open.add(b.id);     // the newest opens by itself, once
       if (A.open.has(b.id)) {
-        const need = !A.full[b.id] || b.status === "running" || b.status === "writing tags" || A.full[b.id].status !== b.status;
+        const need = !A.full[b.id] || b.status === "running" || b.status === "writing tags" || A.full[b.id].status !== b.status
+          || A.edited.has(b.id);
         if (need) {
-          try { A.full[b.id] = await api(`/api/grid/batch/${b.id}`); GridPlayer.update(A.full[b.id]); } catch (_) { /* removed */ }
+          A.edited.delete(b.id);
+          try {
+            const had = A.full[b.id], r = await api(`/api/grid/batch/${b.id}?since=${had ? had.rev : 0}`);
+            if (!had) A.full[b.id] = r;
+            else if (A.full[b.id] === had && r.rev >= had.rev) {         // else a later answer already came in
+              for (const t of r.items) had.items[t.i] = t;
+              changed[b.id] = r.items;
+              Object.assign(had, r, { items: had.items });
+            }
+            GridPlayer.update(A.full[b.id]);
+          } catch (_) { A.edited.add(b.id); }          // removed, or ask again next time
         }
       }
     }
-    $("#an-batches").innerHTML = d.batches.map(batchHTML).join("");
+    const box = $("#an-batches"), ids = new Set(d.batches.map((b) => b.id));
+    for (const id in A.cards) if (!ids.has(id)) { clearSongs(A.cards[id]); A.cards[id].el.remove(); delete A.cards[id]; }
+    d.batches.forEach((b, n) => {
+      const c = A.cards[b.id] ||= newCard(b.id), full = A.full[b.id];
+      c.top.innerHTML = batchHTML(b);
+      if (box.children[n] !== c.el) box.insertBefore(c.el, box.children[n] || null);
+      if (!A.open.has(b.id)) clearSongs(c);
+      else if (full && (c.full !== full || changed[b.id])) drawSongs(c, full, c.full === full ? changed[b.id] : null);
+    });
     if (d.busy && !$("#tab-analyze").hidden) A.pollT = setTimeout(loadBatches, 1200);
   }
   $("#an-batches").addEventListener("click", async (ev) => {
@@ -407,8 +503,8 @@
     loadBatches();
   });
 
-  // after a grid edit in the player: show it in the list (refetch that batch)
-  GridPlayer.onEdited = (bid) => { delete A.full[bid]; if (!$("#tab-analyze").hidden) loadBatches(); };
+  // after a grid edit in the player: show it in the list (ask what changed in that batch)
+  GridPlayer.onEdited = (bid) => { A.edited.add(bid); if (!$("#tab-analyze").hidden) loadBatches(); };
   document.addEventListener("c9:tab", (e) => {
     if (e.detail !== "analyze") return;
     if (A.loaded) loadSources(false); else A.loaded = loadSources(true);

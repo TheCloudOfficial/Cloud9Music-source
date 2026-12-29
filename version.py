@@ -301,5 +301,24 @@ Patch notes (every change bumps the last number; the user guide's "Patch notes" 
         Security: Stems only plays and saves files from its own Stems folder, even after restoring a changed backup
 1.1.1   A song shows up in its folder only once it's fully downloaded, so the app no longer starts analyzing one that's still
         coming in, and a cancelled download leaves nothing behind
+1.1.2   Security: a file that only pretends to be a song is refused before it's analyzed
+        Security: the Download tab opens links only on sites it knows. A direct link to a file on another website no longer
+        works, and neither does a Bandcamp page on an artist's own web address (their bandcamp.com link does)
+        Security: browser sign-in reads cookies only from the sites it uses
+        The privacy policy changed: reports you send are now kept for 30 days instead of a year
+        Full disk: Stems works again as soon as there's room, where new songs stayed queued until the app was reopened.
+        Every tab now says when the disk is full
+        Stems: a song's folder appears only once all its stems are saved, so quitting halfway no longer leaves a partial
+        folder and a second one named (2)
+        A set whose drive is unplugged during a Cloud Catch scan no longer counts as finished: the app says so, keeps the
+        songs it found, and Try again carries on once the drive is back
+        A download that breaks off partway is tried again by itself
+        Analyze & Prep: the window no longer freezes at every update while a long playlist is analyzed, and Hide tracks
+        works on the newest analysis, whose list used to open again by itself
+1.1.3   Hot cues: every pad has one job, the same on every song. A start, B mix in, C drop, D breakdown, E second drop,
+        F mix out; G and H stay free, and a pad stays empty when the song has no such moment. Before, a pad's job changed
+        from song to song
+        Hot cues use rekordbox's own pad colors, and the color picker shows those and bright green instead of 62 colors.
+        Cues you placed or changed keep their place and color
 """
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.3"

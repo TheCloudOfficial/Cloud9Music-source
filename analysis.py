@@ -241,11 +241,8 @@ class Store:
 
 # -------------------------------------------------------------- analysis
 def _load(path: str):
-    import essentia
-    import essentia.standard as es
-    essentia.log.infoActive = False
-    essentia.log.warningActive = False
-    return es.MonoLoader(filename=path, sampleRate=44100)()
+    import audiofile
+    return audiofile.load(path)
 
 
 def analyze_audio(path: str) -> dict:
