@@ -553,13 +553,17 @@ class Analyzer:
         procs.shutdown(wait=False, cancel_futures=True)
 
     def _analyze(self, path: str, fn=analyze_audio, *args):
-        try:
+        with self.lock:                         # the first songs arrive together: one pool, not one each
             if self.procs is None:
                 self.procs = ProcessPoolExecutor(max_workers=self.workers, initializer=_exit_with_parent,
                                                  initargs=(os.getpid(),))
-            return self.procs.submit(fn, path, *args).result(timeout=300)
+            procs = self.procs
+        try:
+            return procs.submit(fn, path, *args).result(timeout=300)
         except BrokenProcessPool:
-            self.procs = None
+            with self.lock:
+                if self.procs is procs:         # not the new one another song already started
+                    self.procs = None
             return fn(path, *args)              # fall back to analyzing in this process
 
     def _work_energy(self, path: str) -> None:

@@ -126,14 +126,21 @@ class Batches:
             self._finish(b)
         return b
 
-    def _analyze(self, path: str, opts: dict) -> dict:
-        try:
+    def _workers(self) -> ProcessPoolExecutor:
+        with self.lock:                          # the first songs arrive together: one pool, not one each
             if self.procs is None:
                 self.procs = ProcessPoolExecutor(max_workers=self.workers + 1, initializer=_exit_with_parent,
                                                  initargs=(os.getpid(),))
-            return self.procs.submit(beatgrid.analyze, path, opts).result(timeout=600)
+            return self.procs
+
+    def _analyze(self, path: str, opts: dict) -> dict:
+        procs = self._workers()
+        try:
+            return procs.submit(beatgrid.analyze, path, opts).result(timeout=600)
         except BrokenProcessPool:
-            self.procs = None
+            with self.lock:
+                if self.procs is procs:          # not the new one another song already started
+                    self.procs = None
             return beatgrid.analyze(path, opts)          # analyze in this process instead
 
     def _run(self, b: dict, it: dict) -> None:
@@ -371,10 +378,7 @@ class Batches:
         except OSError:
             return
         try:
-            if self.procs is None:
-                self.procs = ProcessPoolExecutor(max_workers=self.workers + 1, initializer=_exit_with_parent,
-                                                 initargs=(os.getpid(),))
-            res = self.procs.submit(structure.reanalyze, path, patch["sections"], duration).result(timeout=600)
+            res = self._workers().submit(structure.reanalyze, path, patch["sections"], duration).result(timeout=600)
         except Exception:  # noqa: BLE001 - keep the old phrases rather than none
             res = {}
         try:

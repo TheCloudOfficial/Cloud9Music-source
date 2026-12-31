@@ -37,6 +37,7 @@ def _mel_and_net(model_dir: Path):
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
+    from safetensors.torch import load_file
 
     class ConvBlock(nn.Module):
         def __init__(self, i, o):
@@ -68,8 +69,7 @@ def _mel_and_net(model_dir: Path):
             emb = F.relu_(self.fc1(x))
             return emb, torch.sigmoid(self.fc_audioset(emb))
 
-    ck = torch.load(model_dir / "Cnn10_mAP=0.380.pth", map_location="cpu", weights_only=True)
-    sd = ck.get("model", ck)
+    sd = load_file(model_dir / "Cnn10.safetensors")
     net = Cnn10()
     missing, unexpected = net.load_state_dict({k: v for k, v in sd.items() if not k.startswith(
         ("spectrogram_extractor", "logmel_extractor"))}, strict=False)
@@ -86,6 +86,7 @@ def load(model_dir: Path) -> dict:
     with _LOCK:
         if not _MODEL:
             import torch
+            torch.set_num_threads(2)             # light: this runs in the background
             net, melW, labels = _mel_and_net(model_dir)
             _MODEL.update(net=net, melW=melW, labels=labels, torch=torch,
                           window=torch.hann_window(1024),

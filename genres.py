@@ -20,6 +20,8 @@ import queue
 import random
 import threading
 import time
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 import analysis
@@ -39,6 +41,8 @@ class GenreService:
         self.q: queue.Queue = queue.Queue()
         self.queued: set[str] = set()
         self.lock = threading.Lock()
+        self.proc: ProcessPoolExecutor | None = None
+        self.proc_died = False
         self.known: list[tuple] | None = None      # [(vector, genre)]
         self.known_at = 0.0
         self.state = {"learning": 0, "learned": 0, "filled": 0}
@@ -83,6 +87,24 @@ class GenreService:
                 self.consider(p)
 
     # ------------------------------------------------------------ fingerprints (cached)
+    def _apart(self, fn, *args):
+        """Run the network in a process of its own: PyTorch can abort while it loads, and that would close the app.
+        If the process dies, no more are started until the next launch."""
+        with self.lock:
+            if self.proc_died:
+                raise RuntimeError("genres by sound are off until the next launch")
+            if self.proc is None:
+                self.proc = ProcessPoolExecutor(max_workers=1, initializer=analysis._exit_with_parent,
+                                                initargs=(os.getpid(),))
+        try:
+            return self.proc.submit(fn, *args).result()
+        except BrokenProcessPool:
+            with self.lock:
+                if not self.proc_died:
+                    print("Genres by sound stopped: their process closed unexpectedly. Off until the next launch.")
+                self.proc_died = True
+            raise
+
     def _fp(self, path: str, duration: float | None = None):
         try:
             st = os.stat(path)
@@ -93,7 +115,7 @@ class GenreService:
                            (path, st.st_size, st.st_mtime)).fetchone()
         if r:
             return G.from_blob(r["vec"]), json.loads(r["styles"] or "{}")
-        vec, styles = G.fingerprint(path, self.ffmpeg, self.model_dir, duration)
+        vec, styles = self._apart(G.fingerprint, path, self.ffmpeg, self.model_dir, duration)
         with self.store.lock, self.store._db() as db:
             db.execute("INSERT OR REPLACE INTO genre_fp VALUES (?,?,?,?,?)",
                        (path, st.st_size, st.st_mtime, G.to_blob(vec), json.dumps(styles)))
@@ -127,8 +149,6 @@ class GenreService:
         time.sleep(45)                          # let the app finish starting
         while True:
             try:
-                import torch
-                torch.set_num_threads(2)
                 lab = self._labelled()
                 todo = [(p, d, g) for g, items in lab.items() for p, d in items[:PER_GENRE]]
                 self.state["learning"] = len(todo)

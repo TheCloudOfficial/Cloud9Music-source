@@ -325,5 +325,10 @@ Patch notes (every change bumps the last number; the user guide's "Patch notes" 
         Undo now leaves it alone and says so, and a second Undo goes on to the send before it. The Undo button in Playlists
         stays when an Undo is refused
         Send to Serato: new WAV, AIF and M4A songs get the file type names Serato DJ itself uses
+1.1.5   Working out a song's genre from its sound can no longer close the app: that part now runs on its own, and if it
+        fails, everything else keeps going
+        Genre from sound works again. Its model couldn't be opened, so songs without a genre only got one from rekordbox
+        or the online stores
+        Several new songs arriving at once share one set of analysis helpers instead of starting one set each
 """
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.5"

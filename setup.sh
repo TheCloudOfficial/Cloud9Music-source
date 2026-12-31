@@ -55,8 +55,19 @@ model() {   # file, address, SHA-256
   echo "$3  $1.part" | shasum -a 256 -c - >/dev/null || { echo "✗ checksum mismatch: $1"; rm -f "$1.part"; exit 1; }
   mv "$1.part" "$1"
 }
-model "models/genre/Cnn10_mAP=0.380.pth" "https://zenodo.org/records/3987831/files/Cnn10_mAP=0.380.pth?download=1" \
-  5240bdc47444e331bbeb54fd741d2b3f933a4526e84b0c17bf3593df94b13962
+# The genre model is published in an old format that PyTorch 2.16 refuses to open safely, and that could run code when
+# opened. So the checked download is opened once, here, and saved in a format that holds weights only.
+if [ ! -f models/genre/Cnn10.safetensors ]; then
+  model .tools/Cnn10.pth "https://zenodo.org/records/3987831/files/Cnn10_mAP=0.380.pth?download=1" \
+    5240bdc47444e331bbeb54fd741d2b3f933a4526e84b0c17bf3593df94b13962
+  echo "5240bdc47444e331bbeb54fd741d2b3f933a4526e84b0c17bf3593df94b13962  .tools/Cnn10.pth" | shasum -a 256 -c - >/dev/null
+  .venv/bin/python -c 'import torch; from safetensors.torch import save_file
+w = torch.load(".tools/Cnn10.pth", map_location="cpu", weights_only=False)["model"]
+save_file({k: v.clone().contiguous() for k, v in w.items()}, "models/genre/Cnn10.safetensors.part")'
+  echo "762417a9acdf31d511c39f096eb87902dd7a39970601f1a65a69593b2f60953f  models/genre/Cnn10.safetensors.part" | shasum -a 256 -c - >/dev/null || { echo "✗ checksum mismatch: the converted genre model"; exit 1; }
+  chmod 644 models/genre/Cnn10.safetensors.part      # it's saved for this account only: the app is for every account
+  mv models/genre/Cnn10.safetensors.part models/genre/Cnn10.safetensors
+fi
 model models/htdemucs/955717e8.safetensors https://huggingface.co/adefossez/HTDemucs/resolve/main/955717e8.safetensors \
   d9fa14133cfcc034a6758923bb3a8ca9f8dfd0b582134643bbf83f72c17576dd
 
