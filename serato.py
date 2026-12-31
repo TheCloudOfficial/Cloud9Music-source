@@ -17,12 +17,15 @@ import shutil
 import struct
 import subprocess
 import time
+from contextlib import suppress
 from pathlib import Path
 
 DB_HEADER = "2.0/Serato Scratch LIVE Database"
 CRATE_HEADER = "1.0/Serato ScratchLive Crate"
 COLUMNS = [("song", "250"), ("artist", "250"), ("bpm", "30"), ("key", "30"), ("album", "250"), ("length", "250"),
            ("comment", "250")]
+# What Serato itself calls these files in its library; every other type goes by its file ending.
+TYPES = {"wav": "wave", "aif": "aiff", "m4a": "quicktime"}
 PARENT = "Cloud9Music"
 MAIN = Path.home() / "Music" / "_Serato_"          # songs on this Mac (tests point this elsewhere)
 
@@ -77,6 +80,11 @@ def library_for(path: str) -> tuple[Path, str]:
     return MAIN, p.lstrip("/")
 
 
+def _drive_away(path: str) -> bool:
+    parts = path.split("/")
+    return path.startswith("/Volumes/") and len(parts) > 3 and not os.path.isdir("/".join(parts[:3]))
+
+
 def running() -> bool:
     return subprocess.run(["pgrep", "-if", r"Serato DJ|ScratchLIVE|Serato Scratch"],
                           capture_output=True).returncode == 0
@@ -112,7 +120,8 @@ def _track(path: str, rel: str, meta: dict) -> bytes:
             meta["year"] = year
     except Exception:  # noqa: BLE001 - Serato reads what's missing itself
         pass
-    f = [("ttyp", _txt(Path(path).suffix.lstrip(".").lower())), ("pfil", _txt(rel)),
+    kind = Path(path).suffix.lstrip(".").lower()
+    f = [("ttyp", _txt(TYPES.get(kind, kind))), ("pfil", _txt(rel)),
          ("tsng", _txt(meta.get("title") or Path(path).stem))]
     for tag, key in (("tart", "artist"), ("talb", "album"), ("tgen", "genre")):
         if meta.get(key):
@@ -222,32 +231,58 @@ def _atomic(f: Path, data: bytes) -> None:
     tmp.replace(f)
 
 
-def last_backup(data_dir: Path) -> Path | None:
+def _backups(data_dir: Path) -> list[Path]:
+    """The sends that can be undone, newest first."""
     root = data_dir / "serato-backups"
-    done = sorted(d for d in root.iterdir() if (d / "manifest.json").exists()) if root.exists() else []
-    return done[-1] if done else None
+    return sorted((d for d in root.iterdir() if (d / "manifest.json").exists()), reverse=True) if root.exists() else []
+
+
+REFUSED = {
+    "away": "“{}” went to a drive that isn't connected. Connect it, then use Undo again. Without the drive, Undo goes on to "
+            "the send before this one.",
+    "changed": "Your Serato library changed after “{}” was sent, so Undo left it alone to keep the newer changes. To remove "
+               "the crate, delete it in Serato. If you use Undo again, it goes on to the send before this one."}
 
 
 def undo(data_dir: Path) -> dict:
-    """Put Serato's files back as they were before the last send."""
+    """Put Serato's files back as they were before the last send. A crate send whose files changed since, or whose drive
+    is away, stays as it is: Undo says so once, and the next time goes on to the send before it."""
     if running():
         raise SendError("Serato DJ is open. Quit it first, then undo.")
-    bdir = last_backup(data_dir)
-    if not bdir:
-        raise SendError("There's nothing to undo.")
-    m = json.loads((bdir / "manifest.json").read_text())
-    if m.get("kind") == "analysis":
-        _undo_analysis(m, data_dir)
-        shutil.rmtree(bdir, ignore_errors=True)
-        return {"undone": m["crate"], "kind": "analysis"}
+    left = "There's nothing to undo."
+    for bdir in _backups(data_dir):
+        manifest = bdir / "manifest.json"
+        m = json.loads(manifest.read_text())
+        if m.get("kind") == "analysis":
+            _undo_analysis(m, data_dir)
+            shutil.rmtree(bdir, ignore_errors=True)
+            return {"undone": m["crate"], "kind": "analysis"}
+        touched = [f for f, _ in m["files"]] + m["new_files"]
+        m.setdefault("written", manifest.stat().st_mtime)    # the send's last write
+        if any(map(_drive_away, touched)):
+            why = "away"
+        elif any(os.path.exists(f) and os.path.getmtime(f) > m["written"] + 2 for f in touched):    # FAT rounds to 2 seconds
+            why = "changed"
+        else:
+            _put_back(m, bdir)
+            return {"undone": m["crate"].replace("%%", " › ")}
+        left, told = REFUSED[why].format(m["crate"].replace("%%", " › ")), m.get("told")
+        _atomic(manifest, json.dumps({**m, "told": why}).encode())
+        if told != why:
+            break
+    raise SendError(left)
+
+
+def _put_back(m: dict, bdir: Path) -> None:
     for orig, saved in m["files"]:
         shutil.copy2(bdir / saved, orig)
     for f in m["new_files"]:
         Path(f).unlink(missing_ok=True)
-    for d in m.get("new_dirs", []):
-        shutil.rmtree(d, ignore_errors=True)                  # a library the send created on a drive
+    for d in m.get("new_dirs", []):                          # a library the send made: only if nothing else is in it
+        for folder in (Path(d) / "Subcrates", Path(d)):
+            with suppress(OSError):
+                folder.rmdir()
     shutil.rmtree(bdir, ignore_errors=True)
-    return {"undone": m["crate"]}
 
 
 # ---------------------------------------------------------------- reading your crates (Analyze & Prep source)

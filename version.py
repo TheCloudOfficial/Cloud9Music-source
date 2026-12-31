@@ -320,5 +320,10 @@ Patch notes (every change bumps the last number; the user guide's "Patch notes" 
         from song to song
         Hot cues use rekordbox's own pad colors, and the color picker shows those and bright green instead of 62 colors.
         Cues you placed or changed keep their place and color
+1.1.4   Undo of a crate sent to Serato DJ never deletes a drive's Serato library. Before, when the send had made that
+        library, Undo removed all of it, with everything Serato DJ had added since. When the library changed after the send,
+        Undo now leaves it alone and says so, and a second Undo goes on to the send before it. The Undo button in Playlists
+        stays when an Undo is refused
+        Send to Serato: new WAV, AIF and M4A songs get the file type names Serato DJ itself uses
 """
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.1.4"

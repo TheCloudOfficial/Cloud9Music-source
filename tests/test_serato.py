@@ -2,6 +2,7 @@
 
 Run: .venv/bin/python -m unittest tests.test_serato
 """
+import os
 import struct
 import sys
 import tempfile
@@ -57,6 +58,77 @@ class SendCrate(unittest.TestCase):
         self.assertEqual((self.main / "database V2").read_bytes(), self.before)
         self.assertFalse((self.main / "Subcrates" / "Cloud9Music%%Coba Round 2.crate").exists())
         self.assertFalse((self.main / "neworder.pref").exists())
+
+    def drive(self, name="Drive"):
+        root = self.tmp / name
+        root.mkdir(exist_ok=True)
+        c = song(root / "c.wav")
+        return root / "_Serato_", c, mock.patch.object(serato, "library_for", lambda path: (root / "_Serato_", "c.wav"))
+
+    def later(self, f):
+        t = f.stat().st_mtime + 60
+        os.utime(f, (t, t))
+
+    def test_new_songs_get_seratos_own_name_for_their_file_type(self):
+        for name, kind in (("x.wav", "wave"), ("x.WAV", "wave"), ("x.aif", "aiff"), ("x.aiff", "aiff"),
+                           ("x.m4a", "quicktime"), ("x.mp3", "mp3"), ("x.flac", "flac")):
+            entry = serato._track(str(song(self.tmp / name)), name, {})
+            self.assertIn(serato._rec("ttyp", serato._txt(kind)), entry, name)
+
+    def test_undo_keeps_what_serato_saved_after_the_send(self):
+        lib, c, there = self.drive()
+        with there:
+            serato.send_crate("First", [{"path": str(c)}], self.data)           # creates the drive's library
+        db = lib / "database V2"
+        db.write_bytes(db.read_bytes() + b"more from Serato")
+        self.later(db)
+        (lib / "History").mkdir()
+        saved = db.read_bytes()
+        with self.assertRaisesRegex(serato.SendError, "First” was sent, so Undo left it alone to keep the newer changes"):
+            serato.undo(self.data)
+        with self.assertRaisesRegex(serato.SendError, "left it alone"):         # nothing before it: it says so again
+            serato.undo(self.data)
+        self.assertEqual(db.read_bytes(), saved)
+        self.assertTrue((lib / "Subcrates" / "Cloud9Music%%First.crate").exists())
+        self.assertTrue((lib / "History").exists())
+
+    def test_undo_removes_a_library_it_made_but_not_other_files_in_it(self):
+        for extra in (None, "Recording.wav"):
+            lib, c, there = self.drive()
+            with there:
+                serato.send_crate("First", [{"path": str(c)}], self.data)
+            if extra:
+                (lib / extra).write_bytes(b"the DJ's own")
+            serato.undo(self.data)
+            self.assertEqual([p.name for p in lib.glob("*")], [extra] if extra else [])
+            self.assertEqual(lib.exists(), bool(extra))
+
+    def test_a_send_that_stays_does_not_hold_back_the_one_before_it(self):
+        for why, says in (("changed", "newer changes"), ("away", "isn't connected")):
+            serato.send_crate("On the Mac", [{"path": str(self.b)}], self.data)
+            lib, c, there = self.drive(why)
+            with there:
+                serato.send_crate("On the drive", [{"path": str(c)}], self.data)
+            if why == "changed":
+                self.later(lib / "database V2")
+            on_drive = (lib / "database V2").read_bytes()
+            gone = lambda path, away=why == "away", at=str(lib): away and path.startswith(at)   # noqa: E731
+            with mock.patch.object(serato, "_drive_away", gone):
+                with self.assertRaisesRegex(serato.SendError, says):
+                    serato.undo(self.data)
+                self.assertNotEqual((self.main / "database V2").read_bytes(), self.before)
+                self.assertEqual(serato.undo(self.data), {"undone": "Cloud9Music › On the Mac"})
+            self.assertEqual((self.main / "database V2").read_bytes(), self.before)
+            self.assertEqual((lib / "database V2").read_bytes(), on_drive)
+            if why == "away":                                                   # connected again: still undone
+                self.assertEqual(serato.undo(self.data), {"undone": "Cloud9Music › On the drive"})
+                self.assertFalse(lib.exists())
+
+    def test_a_drive_is_away_only_when_its_volume_folder_is_missing(self):
+        with mock.patch.object(serato.os.path, "isdir", lambda p: p == "/Volumes/Here"):
+            self.assertTrue(serato._drive_away("/Volumes/Gone/Music/a.wav"))
+            self.assertFalse(serato._drive_away("/Volumes/Here/Music/a.wav"))
+            self.assertFalse(serato._drive_away("/Users/dj/Music/a.wav"))
 
     def test_refuses_while_serato_is_open(self):
         with mock.patch.object(serato, "running", lambda: True):

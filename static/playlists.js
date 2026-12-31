@@ -235,8 +235,15 @@
         r.missing.length ? ` <span class="warnx">${r.missing.length} not sent: the file isn't on this Mac or a connected drive.</span>` : ""}
         <button class="link" data-serato-undo>Undo</button>`;
       box.querySelector("[data-serato-undo]").onclick = async () => {
-        try { await api("/api/serato/undo", {}); box.textContent = "Undone: Serato is back as it was."; }
-        catch (err) { box.innerHTML = `<span class="t-err">${esc(err.message)}</span>`; }
+        try {
+          const u = await api("/api/serato/undo", {});         // can be an earlier send than the one shown here
+          box.textContent = u.kind === "analysis" ? "Undone: the last analysis you sent to Serato. Those songs’ tags are back as they were."
+            : `Undone: crate “${u.undone}”. Serato is back as it was before that send.`;
+        }
+        catch (err) {                                        // the button stays: the message can ask for Undo again
+          const said = box.querySelector(".t-err") || box.appendChild(document.createElement("div"));
+          said.className = "t-err"; said.textContent = err.message;
+        }
       };
     } catch (err) { box.innerHTML = `<span class="t-err">${esc(err.message)}</span>`; }
   }
